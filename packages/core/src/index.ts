@@ -32,6 +32,7 @@ export * from "./writeScope.js";
 export * from "./sdkAdapter.js";
 export * from "./prepare.js";
 export * from "./escalate.js";
+export * from "./question.js";
 export * from "./runner.js";
 export * from "./dispatcher.js";
 
