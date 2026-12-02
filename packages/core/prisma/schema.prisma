@@ -147,6 +147,9 @@ model Run {
 
   /// Set while status is awaiting_input, so the question survives a reload.
   pendingQuestion String?
+  /// JSON-TEXT ParkedState: the questions this run asked, their answers, and the
+  /// first pass's artifact baseline. Null for a run that never asked.
+  parkedState     String?
 
   events    RunEvent[]
   artifacts Artifact[]
