@@ -1,24 +1,30 @@
 /**
- * Purpose: show the question a run is blocked on, and be honest that Arnold
- * cannot answer it yet. A `needs-human` agent can stop mid-run and ask; the run
- * then sits at `awaiting_input` until a later phase adds the reply channel.
- *
- * Stated plainly rather than hidden behind a disabled input, because an operator
- * who thinks they can answer here will sit and wait for a run that is never going
- * to move.
+ * Purpose: show the question a run is parked on, and take the answer. Sending it
+ * starts a new pass of the same run in the same worktree (feature 3.1).
  */
 
+"use client";
+
+import { useState } from "react";
+import { Button, Textarea } from "@heroui/react";
 import { MessageCircleQuestion } from "lucide-react";
 import { RunStatusChip } from "@/components/badges";
 import type { RunStatus } from "@/components/types";
+import { useAnswerRun } from "@/hooks/useAnswerRun";
 
 export function PendingQuestionCallout({
+	pendingQuestionRunId,
 	pendingQuestionText,
 	pendingQuestionStatus,
 }: {
+	pendingQuestionRunId: string;
 	pendingQuestionText: string;
 	pendingQuestionStatus: RunStatus;
 }) {
+	const [answerDraft, setAnswerDraft] = useState("");
+	const { answerRunPending, answerRunError, answerRunSubmit } =
+		useAnswerRun(pendingQuestionRunId);
+
 	return (
 		<section className="rounded-large border border-warning-400 bg-warning-50/10 p-4">
 			<header className="mb-2 flex flex-wrap items-center gap-2">
@@ -27,14 +33,43 @@ export function PendingQuestionCallout({
 				<RunStatusChip runStatus={pendingQuestionStatus} />
 			</header>
 
-			<blockquote className="border-l-2 border-warning-400 pl-3 text-sm text-foreground">
+			<blockquote className="whitespace-pre-wrap border-l-2 border-warning-400 pl-3 text-sm text-foreground">
 				{pendingQuestionText}
 			</blockquote>
 
+			<form
+				className="mt-3 flex flex-col items-start gap-2"
+				onSubmit={(event) => {
+					event.preventDefault();
+					void answerRunSubmit(answerDraft).then((sent) => {
+						if (sent) setAnswerDraft("");
+					});
+				}}
+			>
+				<Textarea
+					aria-label="Your answer"
+					placeholder="Your answer"
+					minRows={2}
+					value={answerDraft}
+					onValueChange={setAnswerDraft}
+				/>
+				<Button
+					type="submit"
+					size="sm"
+					color="warning"
+					isLoading={answerRunPending}
+					isDisabled={answerDraft.trim() === ""}
+				>
+					Answer and continue
+				</Button>
+				{answerRunError ? (
+					<p className="text-xs text-danger">{answerRunError}</p>
+				) : undefined}
+			</form>
+
 			<p className="mt-3 text-xs text-default-500">
-				Answering from the console lands in a later phase. For now the run holds at{" "}
-				<span className="font-mono">awaiting_input</span> until it is cancelled, or until it
-				hits its wall-clock budget. Nothing is being spent while it waits.
+				The run keeps its worktree and waits. Nothing is being spent until you answer;
+				cancel it to give the worktree back.
 			</p>
 		</section>
 	);

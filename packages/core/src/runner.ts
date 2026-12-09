@@ -7,12 +7,15 @@
  * The one invariant this file exists to hold: a run never stays in "running".
  * Every exit path — success, throw, timeout, cancellation — writes a terminal
  * status, because a run stuck in "running" is invisible to the budget check and
- * pins its workspace forever.
+ * pins its workspace forever. The one exit that is not terminal is a question:
+ * the run parks at "awaiting_input", keeps its workspace on purpose, and is
+ * started again by `answerRun` (dispatcher.ts) or ended by `cancelRun`.
  */
 
-import { query, type Options } from "@anthropic-ai/claude-agent-sdk";
+import { existsSync } from "node:fs";
+import { query, type Options, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { Agent, Repo, Run } from "@prisma/client";
-import { isTerminalStatus, onChangesOf, type AgentManifest } from "./agents.js";
+import { effectiveExecution, isTerminalStatus, onChangesOf, type AgentManifest } from "./agents.js";
 import { publishRunEvent, publishRunStatus } from "./bus.js";
 import { capturePatch, deliverRunChanges } from "./changes.js";
 import { collectArtifacts, parseOutcome, snapshotArtifacts } from "./collect.js";
@@ -26,13 +29,21 @@ import {
 	type SandboxProfile,
 } from "./sandbox.js";
 import { prisma } from "./db.js";
-import { errorMessageOf, NotFoundError, ValidationError } from "./errors.js";
+import { errorMessageOf, NotFoundError, ValidationError, WorkspaceError } from "./errors.js";
 import { parseJsonColumn, stringifyJsonColumn } from "./json.js";
 import { checkBudget, recordUsage } from "./ledger.js";
 import { recordProvenance } from "./notary.js";
 import { decideEscalation, escalationPrompt } from "./escalate.js";
 import { hostCheckExecutor, prepareContext, sandboxCheckExecutor } from "./prepare.js";
 import { renderPrompt } from "./prompt.js";
+import {
+	MAX_QUESTIONS,
+	parseQuestion,
+	questionInstructions,
+	readParkedState,
+	resumeContext,
+	type ParkedState,
+} from "./question.js";
 import {
 	gateAsPreToolUseHook,
 	isAbortError,
@@ -49,6 +60,7 @@ import {
 	mirrorPathFor,
 	readBookkeepingPaths,
 	releaseWorkspace,
+	type WorkspaceLease,
 } from "./workspace.js";
 
 /** In-flight runs, so `cancelRun` can reach a loop it did not start. */
@@ -97,12 +109,19 @@ async function appendRunEvent(
 	});
 }
 
+/** The SDK's `query`, narrowed to what the Runner uses, so a check can stand in for it. */
+export type QueryFn = (input: { prompt: string; options: Options }) => AsyncIterable<SDKMessage>;
+
 /**
- * Run the agent behind `runId`. Resolves once a terminal status is written; it
+ * Run the agent behind `runId`, or carry on with it after an answer. Resolves
+ * once a terminal status or `awaiting_input` is written; it
  * never rejects, because the only caller in Phase 0 is a fire-and-forget from the
  * Dispatcher and an unhandled rejection there would take down the web process.
  */
-export async function runAgent(runId: string): Promise<void> {
+export async function runAgent(
+	runId: string,
+	{ runQuery = query }: { runQuery?: QueryFn } = {},
+): Promise<void> {
 	const run: LoadedRun | null = await prisma.run.findUnique({
 		where: { id: runId },
 		include: { agent: true, repo: true },
@@ -110,10 +129,22 @@ export async function runAgent(runId: string): Promise<void> {
 	if (run === null) {
 		throw new NotFoundError(`no run "${runId}"`, { runId });
 	}
+	// Cancelled between being queued and being picked up: nothing to start.
+	if (isTerminalStatus(run.status)) return;
 
 	const manifest = parseJsonColumn<Partial<AgentManifest>>(run.agent.manifest, {});
-	let seq = 0;
-	let workspaceId: string | undefined;
+	// Set when this run asked a question and has been answered: it carries on in
+	// its own worktree, and its events, spend and baseline carry on with it.
+	const resumed: ParkedState | undefined = readParkedState(run.parkedState);
+	const lastEvent = await prisma.runEvent.findFirst({
+		where: { runId },
+		orderBy: { seq: "desc" },
+		select: { seq: true },
+	});
+	let seq = lastEvent?.seq ?? 0;
+	let parked = false;
+	let workspaceId: string | undefined =
+		resumed === undefined ? undefined : (run.workspaceId ?? undefined);
 	let workspacePath: string | undefined;
 	const inflight: InflightRun = {
 		abortController: new AbortController(),
@@ -126,9 +157,11 @@ export async function runAgent(runId: string): Promise<void> {
 	// loop as a message carrying the run's usage and then ends the iterator with a
 	// throw, so the catch below is where a failed run's spend must be recorded.
 	// Before this, a run that hit maxTurns cost $1.00 and the ledger saw $0.
-	let usageCostUsd = 0;
-	let usageTokens = 0;
-	let usageTurns = 0;
+	let usageCostUsd = run.costUsd;
+	let usageTokens = run.tokens;
+	let usageTurns = run.numTurns;
+	// What the ledger already holds for this run, from the passes before a park.
+	const ledgered = { cost: run.costUsd, tokens: run.tokens };
 	let usageRecorded = false;
 	let usageClasses: ReturnType<typeof usageByClass> = [];
 
@@ -163,17 +196,15 @@ export async function runAgent(runId: string): Promise<void> {
 
 		const args = parseJsonColumn<Record<string, string>>(run.args, {});
 		const baseRef = run.baseRef ?? run.repo.defaultBranch;
-		const lease = await leaseWorkspace({
-			repo: run.repo,
-			baseRef,
-			manifest: fullManifest,
-			runId,
-		});
+		const lease =
+			resumed === undefined
+				? await leaseWorkspace({ repo: run.repo, baseRef, manifest: fullManifest, runId })
+				: await parkedLease(run);
 		workspaceId = lease.workspaceId;
 		workspacePath = lease.workspacePath;
 
 		await setRunStatus(runId, "running", {
-			startedAt: new Date(),
+			startedAt: run.startedAt ?? new Date(),
 			workspaceId: lease.workspaceId,
 			baseRef: lease.workspaceBaseRef,
 			baseSha: lease.workspaceBaseSha,
@@ -227,10 +258,15 @@ export async function runAgent(runId: string): Promise<void> {
 					? hostCheckExecutor
 					: sandboxCheckExecutor(sandbox.profile, runId),
 		});
-		const promptBody =
-			prepared.contextBlock === ""
-				? withFindings
-				: `${withFindings.trimEnd()}\n${prepared.contextBlock}`;
+		const mayAsk = effectiveExecution(fullManifest, args) === "needs-human";
+		const promptBody = [
+			withFindings.trimEnd(),
+			prepared.contextBlock,
+			mayAsk ? questionInstructions() : "",
+			resumed === undefined ? "" : resumeContext(resumed.exchanges),
+		]
+			.filter((section) => section !== "")
+			.join("\n\n");
 		if (fullManifest.prepare !== undefined) {
 			await appendRunEvent(runId, ++seq, "log", {
 				message: "prepared context",
@@ -256,13 +292,15 @@ export async function runAgent(runId: string): Promise<void> {
 		// Taken before the loop, so collection can tell this run's files from the
 		// ones the checkout already carried. A leased worktree is a real checkout:
 		// example-repo tracks 51 files under .pr-loop/reports alone.
-		const artifactBaseline = await snapshotArtifacts(
-			lease.workspacePath,
-			fullManifest.artifactGlobs,
-		);
+		// A resumed run keeps its first baseline, or what it wrote before asking
+		// would count as pre-existing and never be collected.
+		const artifactBaseline =
+			resumed === undefined
+				? await snapshotArtifacts(lease.workspacePath, fullManifest.artifactGlobs)
+				: new Map(resumed.baseline);
 
 		await appendRunEvent(runId, ++seq, "log", {
-			message: `leased ${lease.workspacePath} at ${lease.workspaceBaseSha}`,
+			message: `${resumed === undefined ? "leased" : "resumed in"} ${lease.workspacePath} at ${lease.workspaceBaseSha}`,
 			allowedTools: effectiveAllowList,
 			declaredTools,
 			preexistingArtifactMatches: artifactBaseline.size,
@@ -335,15 +373,22 @@ export async function runAgent(runId: string): Promise<void> {
 			options.pathToClaudeCodeExecutable = sandbox.claudeExecutable;
 		}
 
-		let assistantText = "";
+		let assistantText = (resumed?.exchanges ?? [])
+			.map((exchange) => `${exchange.report}\n`)
+			.join("");
 		let finalMessageText = "";
 		let resultWasError = false;
 		// What earlier passes of this run already spent: a result's usage covers its
 		// own query only, and the run's totals are all of them.
-		let spentBefore = { cost: 0, tokens: 0, turns: 0, classes: usageClasses };
+		let spentBefore = {
+			cost: usageCostUsd,
+			tokens: usageTokens,
+			turns: usageTurns,
+			classes: usageClasses,
+		};
 
 		const runPass = async (prompt: string, passOptions: Options): Promise<void> => {
-			for await (const message of query({ prompt, options: passOptions })) {
+			for await (const message of runQuery({ prompt, options: passOptions })) {
 				seq += 1;
 				const eventType = runEventTypeFor(message);
 				await appendRunEvent(runId, seq, eventType, message);
@@ -369,6 +414,58 @@ export async function runAgent(runId: string): Promise<void> {
 		};
 
 		await runPass(promptBody, options);
+
+		const asked = resumed?.exchanges.length ?? 0;
+		let failureReason: string | undefined;
+		// Park the run on the question its last pass ended with. True when it parked.
+		const parkOnQuestion = async (): Promise<boolean> => {
+			const question =
+				mayAsk && !resultWasError && !wallClockExpired && !inflight.cancelRequested
+					? parseQuestion(finalMessageText)
+					: undefined;
+			if (question === undefined) return false;
+			if (asked >= MAX_QUESTIONS) {
+				failureReason = `the agent asked again after ${MAX_QUESTIONS} answers, so the run fails instead of waiting`;
+				await appendRunEvent(runId, ++seq, "log", {
+					message: failureReason,
+					failure: true,
+				});
+				resultWasError = true;
+				return false;
+			}
+			clearTimeout(wallClockTimer);
+			wallClockTimer = undefined;
+			await recordUsage(["global", `agent:${run.agentId}`, `repo:${run.repo?.slug}`], {
+				cost: usageCostUsd - ledgered.cost,
+				tokens: usageTokens - ledgered.tokens,
+			});
+			usageRecorded = true;
+			const state: ParkedState = {
+				exchanges: [...(resumed?.exchanges ?? []), { question, report: finalMessageText }],
+				baseline: [...artifactBaseline],
+			};
+			await appendRunEvent(runId, ++seq, "question", { message: question });
+			// A stop that arrived while this was being written wins over the question.
+			// From here a cancel goes through the row, so the write is conditional on it.
+			inflightRuns.delete(runId);
+			if (inflight.cancelRequested) return false;
+			const { count } = await prisma.run.updateMany({
+				where: { id: runId, status: "running" },
+				data: {
+					status: "awaiting_input",
+					pendingQuestion: question,
+					parkedState: stringifyJsonColumn(state),
+					costUsd: usageCostUsd,
+					tokens: usageTokens,
+					numTurns: usageTurns,
+				},
+			});
+			if (count === 1) publishRunStatus(runId, "awaiting_input");
+			parked = count === 1;
+			if (!parked) inflight.cancelRequested = true;
+			return parked;
+		};
+		if (await parkOnQuestion()) return;
 
 		// A stronger second pass, when a trigger fires (#75). Only after a pass that
 		// ended cleanly and was not stopped: a failed or aborted first pass has not
@@ -429,6 +526,9 @@ export async function runAgent(runId: string): Promise<void> {
 			}
 		}
 
+		// The escalation pass may be the one that has a question.
+		if (await parkOnQuestion()) return;
+
 		clearTimeout(wallClockTimer);
 		wallClockTimer = undefined;
 
@@ -462,9 +562,11 @@ export async function runAgent(runId: string): Promise<void> {
 		// Declared order, so the manifest decides which argument's ticket leads:
 		// work-order-scoper lists `ticketKey` before `issueText`, and the pasted
 		// issue routinely cites other tickets.
-		const declaredArgValues = fullManifest.args
-			.map((arg) => args[arg.name])
-			.filter((value): value is string => typeof value === "string");
+		// An answer is the operator's word too: it can name the ticket the branch did not.
+		const declaredArgValues = [
+			...fullManifest.args.map((arg) => args[arg.name]),
+			...(resumed?.exchanges ?? []).map((exchange) => exchange.answer),
+		].filter((value): value is string => typeof value === "string");
 		await recordProvenance(runId, lease.workspacePath, assistantText, declaredArgValues, {
 			baseRef: lease.workspaceBaseRef,
 			baseSha: lease.workspaceBaseSha,
@@ -498,11 +600,13 @@ export async function runAgent(runId: string): Promise<void> {
 				});
 			}
 		}
-		await recordUsage(["global", `agent:${run.agentId}`, `repo:${run.repo.slug}`], {
-			cost: usageCostUsd,
-			tokens: usageTokens,
-		});
-		usageRecorded = true;
+		if (!usageRecorded) {
+			await recordUsage(["global", `agent:${run.agentId}`, `repo:${run.repo.slug}`], {
+				cost: usageCostUsd - ledgered.cost,
+				tokens: usageTokens - ledgered.tokens,
+			});
+			usageRecorded = true;
+		}
 
 		await appendRunEvent(runId, ++seq, "log", {
 			message: `collected ${artifactRows.length} artifact(s), recorded ${outcomeRows.length} outcome(s)`,
@@ -536,7 +640,9 @@ export async function runAgent(runId: string): Promise<void> {
 			costUsd: usageCostUsd,
 			tokens: usageTokens,
 			numTurns: usageTurns,
-			exitReason: resultWasError ? "the SDK reported an error result" : null,
+			exitReason: resultWasError
+				? (failureReason ?? "the SDK reported an error result")
+				: null,
 		});
 	} catch (caught: unknown) {
 		const reason = errorMessageOf(caught);
@@ -557,19 +663,21 @@ export async function runAgent(runId: string): Promise<void> {
 		const status =
 			abortedStatus !== undefined && isAbortError(caught) ? abortedStatus : "failed";
 		const spent = usageCostUsd > 0 || usageTokens > 0;
-		if (spent && !usageRecorded) {
+		const unledgered = usageCostUsd > ledgered.cost || usageTokens > ledgered.tokens;
+		if (unledgered && !usageRecorded) {
 			usageRecorded = true;
 			// Spend only starts after the repo check, but the type cannot know that.
 			const scopes = ["global", `agent:${run.agentId}`];
 			if (run.repo !== null) scopes.push(`repo:${run.repo.slug}`);
-			await recordUsage(scopes, { cost: usageCostUsd, tokens: usageTokens }).catch(
-				(ledgerFailure: unknown) => {
-					console.error(
-						`[arnold] could not record usage for failed run ${runId}`,
-						ledgerFailure,
-					);
-				},
-			);
+			await recordUsage(scopes, {
+				cost: usageCostUsd - ledgered.cost,
+				tokens: usageTokens - ledgered.tokens,
+			}).catch((ledgerFailure: unknown) => {
+				console.error(
+					`[arnold] could not record usage for failed run ${runId}`,
+					ledgerFailure,
+				);
+			});
 		}
 		const usageColumns = spent
 			? { costUsd: usageCostUsd, tokens: usageTokens, numTurns: usageTurns }
@@ -584,8 +692,9 @@ export async function runAgent(runId: string): Promise<void> {
 	} finally {
 		if (wallClockTimer !== undefined) clearTimeout(wallClockTimer);
 		inflightRuns.delete(runId);
-		if (workspaceId !== undefined) {
-			await releaseWorkspace(workspaceId).catch((releaseFailure: unknown) => {
+		// A parked run keeps its worktree: the next pass works in it.
+		if (workspaceId !== undefined && !parked) {
+			await releaseOwnWorkspace(runId, workspaceId).catch((releaseFailure: unknown) => {
 				console.error(
 					`[arnold] releasing workspace ${workspaceId} for run ${runId} failed (path ${workspacePath})`,
 					releaseFailure,
@@ -597,7 +706,7 @@ export async function runAgent(runId: string): Promise<void> {
 		const finalRow = await prisma.run
 			.findUnique({ where: { id: runId }, select: { status: true } })
 			.catch(() => null);
-		if (finalRow !== null && !isTerminalStatus(finalRow.status)) {
+		if (!parked && finalRow !== null && !isTerminalStatus(finalRow.status)) {
 			await setRunStatus(runId, "failed", {
 				endedAt: new Date(),
 				exitReason: "run ended without writing a terminal status",
@@ -606,9 +715,46 @@ export async function runAgent(runId: string): Promise<void> {
 	}
 }
 
+/** Release a worktree only while this run holds it: a lost one may be another run's by now. */
+async function releaseOwnWorkspace(runId: string, workspaceId: string): Promise<void> {
+	const row = await prisma.workspace.findUnique({ where: { id: workspaceId } });
+	if (row?.leasedByRun === runId) await releaseWorkspace(workspaceId);
+}
+
+/**
+ * The worktree a parked run left behind. Anything else — gone from disk, or no
+ * longer leased to this run — means its edits cannot be trusted, so it fails.
+ */
+async function parkedLease(run: Run): Promise<WorkspaceLease> {
+	const row =
+		run.workspaceId === null
+			? null
+			: await prisma.workspace.findUnique({ where: { id: run.workspaceId } });
+	if (
+		row === null ||
+		row.state !== "leased" ||
+		row.leasedByRun !== run.id ||
+		!existsSync(row.path) ||
+		run.baseRef === null ||
+		run.baseSha === null
+	) {
+		throw new WorkspaceError(
+			`run ${run.id} cannot be resumed: its worktree is gone or no longer its own`,
+			{ runId: run.id, workspaceId: run.workspaceId },
+		);
+	}
+	return {
+		workspaceId: row.id,
+		workspacePath: row.path,
+		workspaceBaseRef: run.baseRef,
+		workspaceBaseSha: run.baseSha,
+	};
+}
+
 /**
  * Ask a run to stop. Aborts the SDK query when the run is in this process;
- * otherwise it just marks the row, which stops a queued run from ever starting.
+ * otherwise it marks the row, which ends a parked run or stops a queued one from
+ * starting, and hands back the worktree a parked run was holding.
  */
 export async function cancelRun(runId: string): Promise<void> {
 	const inflight = inflightRuns.get(runId);
@@ -619,10 +765,27 @@ export async function cancelRun(runId: string): Promise<void> {
 		// the usage the run had already accrued.
 		return;
 	}
-	const row = await prisma.run.findUnique({ where: { id: runId }, select: { status: true } });
-	if (row === null || isTerminalStatus(row.status)) return;
-	await setRunStatus(runId, "cancelled", {
-		endedAt: new Date(),
-		exitReason: "cancelled by operator before it started",
+	const row = await prisma.run.findUnique({
+		where: { id: runId },
+		select: { status: true, workspaceId: true, parkedState: true },
 	});
+	if (row === null || isTerminalStatus(row.status)) return;
+	const { count } = await prisma.run.updateMany({
+		where: { id: runId, status: row.status },
+		data: {
+			status: "cancelled",
+			endedAt: new Date(),
+			pendingQuestion: null,
+			exitReason:
+				row.parkedState === null
+					? "cancelled by operator before it started"
+					: "cancelled by operator after it asked a question",
+		},
+	});
+	// The run moved on while it was being read: look again.
+	if (count !== 1) return cancelRun(runId);
+	publishRunStatus(runId, "cancelled");
+	if (row.parkedState !== null && row.workspaceId !== null) {
+		await releaseOwnWorkspace(runId, row.workspaceId);
+	}
 }

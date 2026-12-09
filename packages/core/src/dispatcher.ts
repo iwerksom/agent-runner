@@ -10,12 +10,14 @@
 
 import type { Repo } from "@prisma/client";
 import { effectiveExecution, type AgentManifest } from "./agents.js";
+import { publishRunStatus } from "./bus.js";
 import { prisma } from "./db.js";
 import { BudgetError, ExecutionModeError, NotFoundError, ValidationError } from "./errors.js";
 import { requiresSandbox, tierHold } from "./hold.js";
 import { stringifyJsonColumn } from "./json.js";
 import { checkBudget } from "./ledger.js";
 import { preflightPromptValues, validateArgs } from "./prompt.js";
+import { MAX_ANSWER_CHARS, readParkedState } from "./question.js";
 import { getAgentWithManifest } from "./registry.js";
 import { runAgent } from "./runner.js";
 import { ensureSandboxSelfTest } from "./selftest.js";
@@ -85,12 +87,9 @@ function executionModeAdvice(manifest: AgentManifest): string {
 	const relaxers = manifest.unattendedIfArgs ?? [];
 	const relaxerAdvice =
 		relaxers.length === 0
-			? "There is no argument that removes the dependency, so it cannot run headless."
+			? "There is no argument that removes the dependency, so it cannot run from the console."
 			: `Pass one of ${relaxers.map((name) => `--${name}=`).join(" or ")} to run headless.`;
-	if (manifest.execution === "needs-local-session") {
-		return `${manifest.name} needs a tool only reachable from your machine (for example the Chrome extension). ${relaxerAdvice}`;
-	}
-	return `${manifest.name} may block mid-run waiting on a human decision. ${relaxerAdvice}`;
+	return `${manifest.name} needs a tool only reachable from your machine (for example the Chrome extension). ${relaxerAdvice}`;
 }
 
 /**
@@ -144,8 +143,10 @@ export async function dispatchRun(input: DispatchRunInput): Promise<DispatchRunR
 	// unfilled, before a Run row or a workspace exists.
 	await preflightPromptValues(agentManifest);
 
+	// `needs-human` runs here: it parks on a question and `answerRun` carries it on.
+	// A tool that only the operator's machine has is still out of reach.
 	const execution = effectiveExecution(agentManifest, resolvedArgs);
-	if (execution !== "unattended") {
+	if (execution === "needs-local-session") {
 		throw new ExecutionModeError(executionModeAdvice(agentManifest), {
 			agentId,
 			execution,
@@ -153,27 +154,7 @@ export async function dispatchRun(input: DispatchRunInput): Promise<DispatchRunR
 		});
 	}
 
-	// A tier that can change a repo is held unless solo mode and the sandbox release
-	// it (hold.ts), and even then only once a real container has proved the sandbox
-	// holds. Both refusals happen before a Run row exists.
-	const hold = tierHold(agentManifest);
-	if (hold !== undefined) {
-		throw new ExecutionModeError(hold, { agentId, writeScope: agentManifest.writeScope });
-	}
-	if (requiresSandbox(agentManifest.writeScope)) {
-		const selfTest = await ensureSandboxSelfTest(agentManifest.writeScope, repoRow.slug);
-		if (!selfTest.ok) {
-			throw new ExecutionModeError(
-				`the sandbox self-test failed for ${agentManifest.writeScope}, so it stays held: ${selfTest.failures.join("; ")}`,
-				{ agentId, writeScope: agentManifest.writeScope, failures: selfTest.failures },
-			);
-		}
-	}
-
-	const budgetCheck = await checkBudget(["global", `agent:${agentId}`], agentManifest.budget);
-	if (!budgetCheck.ok) {
-		throw new BudgetError(budgetCheck.reason, { agentId });
-	}
+	await assertMayExecute(agentManifest, repoRow.slug);
 
 	const runRow = await prisma.run.create({
 		data: {
@@ -187,14 +168,123 @@ export async function dispatchRun(input: DispatchRunInput): Promise<DispatchRunR
 		},
 	});
 
+	startRun(runRow.id);
+
+	return { runId: runRow.id };
+}
+
+/**
+ * The refusals that apply to starting a pass, first or resumed. A tier that can
+ * change a repo is held unless solo mode and the sandbox release it (hold.ts), and
+ * even then only once a real container has proved the sandbox holds; then the
+ * day's budget.
+ */
+async function assertMayExecute(manifest: AgentManifest, repoSlug: string): Promise<void> {
+	const agentId = manifest.id;
+	const hold = tierHold(manifest);
+	if (hold !== undefined) {
+		throw new ExecutionModeError(hold, { agentId, writeScope: manifest.writeScope });
+	}
+	if (requiresSandbox(manifest.writeScope)) {
+		const selfTest = await ensureSandboxSelfTest(manifest.writeScope, repoSlug);
+		if (!selfTest.ok) {
+			throw new ExecutionModeError(
+				`the sandbox self-test failed for ${manifest.writeScope}, so it stays held: ${selfTest.failures.join("; ")}`,
+				{ agentId, writeScope: manifest.writeScope, failures: selfTest.failures },
+			);
+		}
+	}
+	const budgetCheck = await checkBudget(["global", `agent:${agentId}`], manifest.budget);
+	if (!budgetCheck.ok) {
+		throw new BudgetError(budgetCheck.reason, { agentId });
+	}
+}
+
+function startRun(runId: string): void {
 	// Phase 5 swap point: replace this with a queue enqueue. Nothing else about
 	// the Dispatcher changes — the Runner already takes only a runId, so the
 	// worker calls the same function. Until then the run executes in the web
 	// process, and the rejection is swallowed here because runAgent already
 	// writes a terminal status for every failure it can see.
-	void runAgent(runRow.id).catch((caught: unknown) => {
-		console.error(`[arnold] run ${runRow.id} escaped runAgent's own error handling`, caught);
+	void runAgent(runId).catch((caught: unknown) => {
+		console.error(`[arnold] run ${runId} escaped runAgent's own error handling`, caught);
 	});
+}
 
-	return { runId: runRow.id };
+/**
+ * Answer the question a run is parked on, and carry it on. A refusal (held tier,
+ * spent budget, agent no longer active) leaves the run parked with its question,
+ * so it can be answered once the reason is gone.
+ */
+export async function answerRun(
+	runId: string,
+	answer: string,
+	{ start = startRun }: { start?: (runId: string) => void } = {},
+): Promise<void> {
+	const text = answer.trim();
+	if (text === "" || text.length > MAX_ANSWER_CHARS) {
+		throw new ValidationError(`an answer must be 1 to ${MAX_ANSWER_CHARS} characters`, {
+			runId,
+		});
+	}
+	const run = await prisma.run.findUnique({ where: { id: runId }, include: { repo: true } });
+	if (run === null) throw new NotFoundError(`no run "${runId}"`, { runId });
+	const state = readParkedState(run.parkedState);
+	const open = state?.exchanges.at(-1);
+	if (run.status !== "awaiting_input" || state === undefined || open === undefined) {
+		throw new ValidationError(
+			`run ${runId} is ${run.status}, so it has no question to answer`,
+			{
+				runId,
+			},
+		);
+	}
+	const { agentRow, agentManifest } = await getAgentWithManifest(run.agentId);
+	if (agentManifest === undefined || agentRow.state !== "active" || run.repo === null) {
+		throw new ValidationError(
+			`run ${runId} cannot be carried on: its agent or repo is no longer runnable. Cancel it.`,
+			{ runId },
+		);
+	}
+	await assertMayExecute(agentManifest, run.repo.slug);
+
+	open.answer = text;
+	// Claimed on the status, so two answers, or an answer racing a cancel, start
+	// at most one pass.
+	const claimed = await prisma.run.updateMany({
+		where: { id: runId, status: "awaiting_input" },
+		data: { status: "queued", pendingQuestion: null, parkedState: stringifyJsonColumn(state) },
+	});
+	if (claimed.count !== 1) {
+		throw new ValidationError(`run ${runId} was answered or cancelled a moment ago`, { runId });
+	}
+	try {
+		const lastEvent = await prisma.runEvent.findFirst({
+			where: { runId },
+			orderBy: { seq: "desc" },
+			select: { seq: true },
+		});
+		await prisma.runEvent.create({
+			data: {
+				runId,
+				seq: (lastEvent?.seq ?? 0) + 1,
+				type: "log",
+				payload: stringifyJsonColumn({ message: `answered: ${text}` }),
+			},
+		});
+		publishRunStatus(runId, "queued");
+		start(runId);
+	} catch (failure: unknown) {
+		// Nothing started, so give the question back rather than strand the run at
+		// queued with its answer box gone.
+		await prisma.run.updateMany({
+			where: { id: runId, status: "queued" },
+			data: {
+				status: "awaiting_input",
+				pendingQuestion: open.question,
+				parkedState: run.parkedState,
+			},
+		});
+		throw failure;
+	}
 }
