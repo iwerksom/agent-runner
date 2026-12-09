@@ -415,15 +415,27 @@ export async function runAgent(
 
 		await runPass(promptBody, options);
 
-		const question =
-			mayAsk && !resultWasError && !wallClockExpired && !inflight.cancelRequested
-				? parseQuestion(finalMessageText)
-				: undefined;
 		const asked = resumed?.exchanges.length ?? 0;
-		if (question !== undefined && asked < MAX_QUESTIONS) {
+		let failureReason: string | undefined;
+		// Park the run on the question its last pass ended with. True when it parked.
+		const parkOnQuestion = async (): Promise<boolean> => {
+			const question =
+				mayAsk && !resultWasError && !wallClockExpired && !inflight.cancelRequested
+					? parseQuestion(finalMessageText)
+					: undefined;
+			if (question === undefined) return false;
+			if (asked >= MAX_QUESTIONS) {
+				failureReason = `the agent asked again after ${MAX_QUESTIONS} answers, so the run fails instead of waiting`;
+				await appendRunEvent(runId, ++seq, "log", {
+					message: failureReason,
+					failure: true,
+				});
+				resultWasError = true;
+				return false;
+			}
 			clearTimeout(wallClockTimer);
 			wallClockTimer = undefined;
-			await recordUsage(["global", `agent:${run.agentId}`, `repo:${run.repo.slug}`], {
+			await recordUsage(["global", `agent:${run.agentId}`, `repo:${run.repo?.slug}`], {
 				cost: usageCostUsd - ledgered.cost,
 				tokens: usageTokens - ledgered.tokens,
 			});
@@ -436,31 +448,24 @@ export async function runAgent(
 			// A stop that arrived while this was being written wins over the question.
 			// From here a cancel goes through the row, so the write is conditional on it.
 			inflightRuns.delete(runId);
-			if (!inflight.cancelRequested) {
-				const { count } = await prisma.run.updateMany({
-					where: { id: runId, status: "running" },
-					data: {
-						status: "awaiting_input",
-						pendingQuestion: question,
-						parkedState: stringifyJsonColumn(state),
-						costUsd: usageCostUsd,
-						tokens: usageTokens,
-						numTurns: usageTurns,
-					},
-				});
-				if (count === 1) publishRunStatus(runId, "awaiting_input");
-				parked = count === 1;
-				if (parked) return;
-				inflight.cancelRequested = true;
-			}
-		}
-		if (question !== undefined && asked >= MAX_QUESTIONS) {
-			await appendRunEvent(runId, ++seq, "log", {
-				message: `the agent asked again after ${MAX_QUESTIONS} answers, so the run fails instead of waiting`,
-				failure: true,
+			if (inflight.cancelRequested) return false;
+			const { count } = await prisma.run.updateMany({
+				where: { id: runId, status: "running" },
+				data: {
+					status: "awaiting_input",
+					pendingQuestion: question,
+					parkedState: stringifyJsonColumn(state),
+					costUsd: usageCostUsd,
+					tokens: usageTokens,
+					numTurns: usageTurns,
+				},
 			});
-			resultWasError = true;
-		}
+			if (count === 1) publishRunStatus(runId, "awaiting_input");
+			parked = count === 1;
+			if (!parked) inflight.cancelRequested = true;
+			return parked;
+		};
+		if (await parkOnQuestion()) return;
 
 		// A stronger second pass, when a trigger fires (#75). Only after a pass that
 		// ended cleanly and was not stopped: a failed or aborted first pass has not
@@ -520,6 +525,9 @@ export async function runAgent(
 				finalMessageText = firstPassText;
 			}
 		}
+
+		// The escalation pass may be the one that has a question.
+		if (await parkOnQuestion()) return;
 
 		clearTimeout(wallClockTimer);
 		wallClockTimer = undefined;
@@ -632,7 +640,9 @@ export async function runAgent(
 			costUsd: usageCostUsd,
 			tokens: usageTokens,
 			numTurns: usageTurns,
-			exitReason: resultWasError ? "the SDK reported an error result" : null,
+			exitReason: resultWasError
+				? (failureReason ?? "the SDK reported an error result")
+				: null,
 		});
 	} catch (caught: unknown) {
 		const reason = errorMessageOf(caught);

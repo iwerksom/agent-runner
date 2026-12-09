@@ -258,19 +258,33 @@ export async function answerRun(
 	if (claimed.count !== 1) {
 		throw new ValidationError(`run ${runId} was answered or cancelled a moment ago`, { runId });
 	}
-	const lastEvent = await prisma.runEvent.findFirst({
-		where: { runId },
-		orderBy: { seq: "desc" },
-		select: { seq: true },
-	});
-	await prisma.runEvent.create({
-		data: {
-			runId,
-			seq: (lastEvent?.seq ?? 0) + 1,
-			type: "log",
-			payload: stringifyJsonColumn({ message: `answered: ${text}` }),
-		},
-	});
-	publishRunStatus(runId, "queued");
-	start(runId);
+	try {
+		const lastEvent = await prisma.runEvent.findFirst({
+			where: { runId },
+			orderBy: { seq: "desc" },
+			select: { seq: true },
+		});
+		await prisma.runEvent.create({
+			data: {
+				runId,
+				seq: (lastEvent?.seq ?? 0) + 1,
+				type: "log",
+				payload: stringifyJsonColumn({ message: `answered: ${text}` }),
+			},
+		});
+		publishRunStatus(runId, "queued");
+		start(runId);
+	} catch (failure: unknown) {
+		// Nothing started, so give the question back rather than strand the run at
+		// queued with its answer box gone.
+		await prisma.run.updateMany({
+			where: { id: runId, status: "queued" },
+			data: {
+				status: "awaiting_input",
+				pendingQuestion: open.question,
+				parkedState: run.parkedState,
+			},
+		});
+		throw failure;
+	}
 }
