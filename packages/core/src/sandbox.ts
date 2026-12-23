@@ -159,6 +159,11 @@ function forgeTokenFor(scope: WriteScope, repoSlug: string | undefined): string 
 	return tokenFor("ARNOLD_GH_PUSH_TOKEN", repoSlug);
 }
 
+/** The push token, for the push Arnold makes itself (bookkeeping.ts). */
+export function pushTokenFor(repoSlug: string): string | undefined {
+	return tokenFor("ARNOLD_GH_PUSH_TOKEN", repoSlug);
+}
+
 export function profileFor(input: ProfileInput): SandboxProfile {
 	const { manifest, workspacePath, mirrorPath, claudeExecutable } = input;
 	const scope = manifest.writeScope;

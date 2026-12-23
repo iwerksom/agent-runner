@@ -78,9 +78,8 @@ give the console a real outcome funnel for free. Prerequisite in the worker
 image: the `k1LoW/gh-copilot-review` gh extension.
 
 **`plan-week`** takes `$1` ISO week, `--windows=`, and `--hours=N`. Its write
-scope is `artifacts` (`.week-plan/**`) plus main bookkeeping: it never creates a
-branch, and its only push is `git checkout main && git pull`, stage the explicit
-`.week-plan/` paths, commit, push. A flat "deploy key cannot push to `main`"
+scope is `artifacts` (`.week-plan/**`) plus main bookkeeping: it runs no git write,
+and Arnold pushes the changed `.week-plan/` files to `main` after the run. A flat "deploy key cannot push to `main`"
 credential rule would make it unrunnable, which is why `mainBookkeeping` is
 orthogonal to the scope tier. Capacity
 source 0 is the Claude in Chrome MCP reading Google Calendar, which is only
@@ -119,12 +118,11 @@ narrow `Bash` to the read-only invocations it actually needs.
 **`work-queue`** takes `${1:-120}` minutes of runway and an optional `$2` WO id.
 It is the reference `draft-pr` agent: branches off `origin/main`, edits code,
 commits, pushes, opens draft PRs, and mutates `.week-plan/queue.jsonl`,
-`log.jsonl`, and `parked/`. It also needs `mainBookkeeping`, both before the
-first order (committing any pending `.week-plan/` state) and before stopping, so
-`draft-pr` alone would block a required step.
+`log.jsonl`, and `parked/`. It also needs `mainBookkeeping`, so that the park files
+it leaves uncommitted reach `main` after the run; no tier lets an agent push there.
 
 Its guardrails are the console's guardrails too, and the manifest should encode
-all of them: never push to `main` beyond bookkeeping, never force-push, never
+all of them: never push to `main`, never force-push, never
 change a PR base, never mark ready for review, never merge, never run
 `/fix-pr-comments`, never edit `.env*` / CI config / release config /
 `.claude/` workflow files, never create or edit Jira issues, never work on a

@@ -86,15 +86,27 @@ export const manifest: AgentManifest = {
 		},
 	],
 
-	// The prompt ends with a summary rather than a structured record, so there is
-	// nothing to chart yet. Give it a JSONL line in the prompt if that changes.
-	reasonCodes: [],
+	outcome: { kind: "json-block" },
+	reasonCodes: [
+		"correctness",
+		"security",
+		"error-handling",
+		"types",
+		"contract",
+		"missing-tests",
+		"conventions",
+		"structure",
+		"doc-drift",
+		"failing-check",
+		"mixed",
+		"none",
+	],
 
 	budget: { dailyCostCapUsd: 4, maxTurns: 40, maxWallClockMinutes: 25 },
 
 	notes: [
 		"Does not push or open the PR. That is the prompt's rule and the manifest's: no git write command is in the allow-list.",
 		"Runs the full verification chain (tsc, vitest, eslint, prettier, knip:production), so give it wall-clock room.",
-		"Produces no artifact and no structured outcome, so it will show a transcript and a cost but nothing to chart.",
+		"Produces no artifact. Its outcome is the json block that ends its summary: clean, fixed or issues-left, with the class of what it found.",
 	],
 };

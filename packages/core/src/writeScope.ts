@@ -35,23 +35,6 @@ export type CanUseToolFn = (
 	input: Record<string, unknown>,
 ) => Promise<ToolDecision>;
 
-/** Which set of paths the bookkeeping gate needs for the command in hand. */
-export type BookkeepingPathKind = "staged" | "unpushed";
-
-/**
- * Reads the paths a bookkeeping commit or push would touch. Injected rather than
- * imported so this module makes decisions and nothing else: the runner passes
- * workspace.ts's `readBookkeepingPaths`, and a test passes a literal list.
- *
- * Absent means the paths cannot be read, which denies. See `denyBookkeeping`.
- */
-export type BookkeepingPathReader = (
-	workspacePath: string,
-	kind: BookkeepingPathKind,
-	/** For `"unpushed"`: the branch the push would land on. */
-	againstRef?: string,
-) => Promise<string[]>;
-
 export type BuildCanUseToolInput = {
 	manifest: Pick<
 		AgentManifest,
@@ -62,11 +45,10 @@ export type BuildCanUseToolInput = {
 	declaredTools?: string[];
 	/**
 	 * The repo's default branch, so a push at it can be told from a push at a
-	 * feature branch. Absent fails closed: an unknown default branch means every
-	 * push is treated as if it could land on main.
+	 * feature branch. Absent fails closed: with an unknown default branch every
+	 * push is refused.
 	 */
 	defaultBranch?: string;
-	readBookkeepingPaths?: BookkeepingPathReader;
 	/**
 	 * The run executes in the Docker sandbox. Only then are `tools.readRoots`
 	 * honoured: they name paths in the image, and outside it the same path is the
@@ -501,62 +483,54 @@ function vcsMutationIn(segment: string): string | undefined {
 	return undefined;
 }
 
-/**
- * The `-m` / `--message` value of a `git commit`, best effort. Returning
- * `undefined` for a commit with no inline message is the point as much as parsing
- * the quoted forms is: a commit that would open an editor has no message to vet,
- * and the bookkeeping gate refuses what it cannot read.
- */
-function commitMessageOf(segment: string): string | undefined {
-	const matched = /(?:^|\s)(?:-m|--message)(?:=|\s+)("([^"]*)"|'([^']*)'|(\S+))/.exec(segment);
-	if (matched === null) return undefined;
-	return matched[2] ?? matched[3] ?? matched[4];
-}
+/** Push flags that change neither what is pushed nor where, so an agent may use them. */
+const SAFE_PUSH_FLAGS = ["-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--porcelain"];
 
 /**
- * True when a commit stages on its own: `-a`, `--all`, or an `a` inside a short
- * flag cluster like `-am`. These defeat the staged-diff check by construction —
- * the diff is read first and the staging happens afterwards — so the gate refuses
- * them instead of trying to predict what they would add.
+ * Why an agent may not run this `git push`, or undefined when it may: it names
+ * `origin` and one or more branches, none of them the default branch, and only
+ * adds commits.
+ *
+ * No agent pushes to the default branch at any scope. The one thing that lands
+ * there, a `mainBookkeeping` grant's files, is pushed by Arnold after the run
+ * (bookkeeping.ts). So this reads the command strictly and refuses what it does
+ * not recognise: `+main`, `HEAD`, `feat main`, a quoted or globbed name and
+ * `--force` each got past a version that looked for the default branch by name.
  */
-function commitStagesEverything(segment: string): boolean {
-	const normalised = segment.replace(/\s+/g, " ").trim();
-	if (/\s--all\b/.test(normalised)) return true;
-	return /\s-[a-zA-Z]*a/.test(normalised);
-}
-
-/**
- * The branch a `git push` would land on, read from the destination side of the
- * refspec so `HEAD:refs/heads/main` is recognised as main. `undefined` means the
- * command names no refspec, which pushes the current branch — unknowable here,
- * and treated as if it could be main.
- */
-function pushTargetOf(segment: string): string | undefined {
-	const normalised = segment.replace(/\s+/g, " ").trim();
-	if (!/^git\s+push\b/.test(normalised)) return undefined;
-	const operands = normalised
-		.split(" ")
-		.slice(2)
-		.filter((word) => !word.startsWith("-"));
-	// [remote, refspec]: the refspec is the second operand when both are present.
-	const refspec = operands[1];
-	if (refspec === undefined) return undefined;
-	const destination = refspec.includes(":") ? (refspec.split(":").pop() ?? "") : refspec;
-	return destination.replace(/^refs\/heads\//, "");
-}
-
-/**
- * Push flags the bookkeeping grant never covers. A grant says "these paths may
- * land on main"; it does not say "history on main may be rewritten or deleted",
- * and `--force` and `--delete` are not describable as a set of paths at all.
- */
-function unsafePushFlagIn(segment: string): string | undefined {
-	const normalised = segment.replace(/\s+/g, " ").trim();
-	const matched =
-		/\s(--force-with-lease|--force|--delete|--mirror|--tags|--all|--prune|-f\b|-d\b)/.exec(
-			normalised,
-		);
-	return matched?.[1];
+export function pushProblem(
+	segment: string,
+	defaultBranch: string | undefined,
+): string | undefined {
+	const words = segment.trim().split(/\s+/).slice(2);
+	const operands: string[] = [];
+	for (const raw of words) {
+		const word = raw.replace(/^(["'])(.*)\1$/, "$2");
+		if (word.startsWith("-")) {
+			if (!SAFE_PUSH_FLAGS.includes(word)) return `the flag ${word} is not permitted`;
+			continue;
+		}
+		operands.push(word);
+	}
+	const [remote, ...refspecs] = operands;
+	if (remote !== "origin" || refspecs.length === 0) {
+		return "name the remote and the branch, as in `git push origin <branch>`";
+	}
+	if (defaultBranch === undefined) return "the repo's default branch is unknown";
+	for (const refspec of refspecs) {
+		if (refspec.startsWith("+")) return `${refspec} is a forced push`;
+		// Anything a shell or git would expand (`$`, `*`, quotes, `~`, `@{`) is refused.
+		if (!/^[\w./#-]+(:[\w./#-]+)?$/.test(refspec)) {
+			return `${refspec} is not a plain branch name`;
+		}
+		const destination = (refspec.split(":").pop() ?? "").replace(/^(refs\/)?heads\//, "");
+		if (destination === "HEAD" || destination.startsWith("refs/")) {
+			return `${refspec} does not name the branch it lands on`;
+		}
+		if (destination === defaultBranch) {
+			return `${defaultBranch} is the default branch, which no agent pushes to`;
+		}
+	}
+	return undefined;
 }
 
 /** Writes that leave the repo: PR comments, non-GET API calls, Jira, HTTP clients. */
@@ -628,7 +602,7 @@ function issueEditOverreachIn(segment: string): string | undefined {
  * every tool use reaches this callback rather than being pre-approved past it.
  */
 export function buildCanUseTool(input: BuildCanUseToolInput): CanUseToolFn {
-	const { manifest, workspacePath, declaredTools, defaultBranch, readBookkeepingPaths } = input;
+	const { manifest, workspacePath, declaredTools, defaultBranch } = input;
 	const readRoots = input.sandboxed === true ? (manifest.tools.readRoots ?? []) : [];
 	const scope = manifest.writeScope;
 	// Rule 1: intersect once, at build time, so every decision uses one list.
@@ -637,7 +611,11 @@ export function buildCanUseTool(input: BuildCanUseToolInput): CanUseToolFn {
 	const stateDirectories = manifest.statePaths.map((statePath) =>
 		statePath.path.replace(/\/+$/, ""),
 	);
-	const bookkeeping = manifest.mainBookkeeping;
+	// A refused commit or push is a turn lost; say what happens to the files instead.
+	const bookkeepingHint =
+		manifest.mainBookkeeping === undefined
+			? ""
+			: `. Leave your state files (${manifest.mainBookkeeping.paths.join(", ")}) uncommitted: Arnold commits and pushes them after the run`;
 
 	/**
 	 * Rules 3, 4 and 5 for one write target. Shared by the write-ish tools and by
@@ -695,114 +673,6 @@ export function buildCanUseTool(input: BuildCanUseToolInput): CanUseToolFn {
 				};
 			}
 		}
-		return undefined;
-	};
-
-	/**
-	 * The guarded-push helper the `MainBookkeeping` contract names. Returns a
-	 * denial, or `undefined` when the grant genuinely covers this command.
-	 *
-	 * Three things have to hold, and all three are about making the grant mean
-	 * what it says. Every path the command would touch is inside `paths`, so
-	 * "may commit .week-plan/" cannot become "may commit src/". The message
-	 * carries `[skip ci]`, because a bookkeeping commit on main that triggers a
-	 * full pipeline is a cost the grant was not asked to authorise. And the paths
-	 * are read, not assumed: if the reader is missing or git fails, the answer is
-	 * no, since an unreadable diff and one full of product code look identical
-	 * from here.
-	 */
-	const denyBookkeeping = async (
-		mutation: string,
-		segment: string,
-		/** The branch a push would land on; unused for a commit. */
-		againstRef: string | undefined,
-	): Promise<ToolDecision | undefined> => {
-		const deny = (reason: string): ToolDecision => ({
-			behavior: "deny",
-			message: `"${mutation}" is gated by this agent's mainBookkeeping grant: ${reason}`,
-		});
-
-		if (bookkeeping === undefined) {
-			return {
-				behavior: "deny",
-				message: `"${mutation}" mutates VCS state, which scope ${scope} does not permit (needs branch-push or higher, or a mainBookkeeping grant)`,
-			};
-		}
-
-		const isCommit = /^git\s+commit\b/.test(segment.trim());
-		const isPush = /^git\s+push\b/.test(segment.trim());
-		if (!isCommit && !isPush) {
-			// The grant is a path allow-list for landing bookkeeping on the default
-			// branch. Nothing else it could be stretched to cover — merge, rebase,
-			// reset, branch creation — is describable as a set of paths.
-			return deny(`the grant covers "git commit" and "git push" only, not "${mutation}"`);
-		}
-
-		if (isCommit) {
-			if (commitStagesEverything(segment)) {
-				return deny(
-					"a commit that stages on its own (-a/--all) cannot be vetted, because the staged diff is read before the staging happens; stage the paths explicitly first",
-				);
-			}
-			const message = commitMessageOf(segment);
-			if (message === undefined) {
-				return deny("the commit passes no -m, so it has no message to check for [skip ci]");
-			}
-			if (!message.includes("[skip ci]")) {
-				return deny(
-					`the commit message must carry [skip ci]; got ${JSON.stringify(message)}`,
-				);
-			}
-		}
-
-		if (isPush) {
-			const unsafeFlag = unsafePushFlagIn(segment);
-			if (unsafeFlag !== undefined) {
-				return deny(
-					`${unsafeFlag} is never covered by a grant, which authorises paths, not history rewrites or ref deletions`,
-				);
-			}
-			if (againstRef === undefined) {
-				return deny(
-					"the branch it would land on cannot be determined, so the diff to authorise cannot be computed; name the refspec, as in `git push origin main`",
-				);
-			}
-		}
-
-		if (readBookkeepingPaths === undefined) {
-			return deny(
-				"no reader was wired up, so the paths it would touch cannot be read; this is a runner bug, not an agent one",
-			);
-		}
-
-		let touched: string[];
-		try {
-			touched = await readBookkeepingPaths(
-				workspacePath,
-				isCommit ? "staged" : "unpushed",
-				againstRef,
-			);
-		} catch (caught: unknown) {
-			return deny(`the paths it would touch could not be read (${String(caught)})`);
-		}
-
-		if (touched.length === 0) {
-			return deny(
-				isCommit
-					? "nothing is staged, so there is no diff to authorise"
-					: "nothing is unpushed, so there is no diff to authorise",
-			);
-		}
-
-		const outside = touched.filter(
-			(target) => matchesAnyGlob(target, bookkeeping.paths) === undefined,
-		);
-		if (outside.length > 0) {
-			return deny(
-				`${outside.join(", ")} ${outside.length === 1 ? "is" : "are"} outside the granted paths (${bookkeeping.paths.join(", ")})`,
-			);
-		}
-
 		return undefined;
 	};
 
@@ -971,30 +841,23 @@ export function buildCanUseTool(input: BuildCanUseToolInput): CanUseToolFn {
 					};
 				}
 				// Applied to every scope below branch-push, not just working-tree: a
-				// read-only agent must not reach VCS mutation either.
-				//
-				// A push that lands on the default branch is checked at EVERY scope,
-				// because that is the case the grant exists for. work-queue sits at
-				// draft-pr or above, where the tier test is already satisfied, and still commits
-				// .week-plan/ straight to main; gating only on the tier would leave its
-				// grant advisory and main unprotected above branch-push.
+				// read-only agent must not reach VCS mutation either. From branch-push up
+				// a push is still read closely, because the sandbox's token cannot tell
+				// one branch from another.
 				const mutation = vcsMutationIn(segment);
-				if (mutation !== undefined) {
-					const pushTarget = pushTargetOf(segment);
-					const landsOnDefaultBranch =
-						/^git\s+push\b/.test(segment.trim()) &&
-						// Both unknowns fail closed: `git push` with no refspec pushes
-						// the current branch, which may well be the default one.
-						(pushTarget === undefined ||
-							defaultBranch === undefined ||
-							pushTarget === defaultBranch);
-					if (landsOnDefaultBranch || !atLeast(scope, "branch-push")) {
-						const decision = await denyBookkeeping(
-							mutation,
-							segment,
-							pushTarget ?? defaultBranch,
-						);
-						if (decision !== undefined) return decision;
+				if (mutation !== undefined && !atLeast(scope, "branch-push")) {
+					return {
+						behavior: "deny",
+						message: `"${mutation}" mutates VCS state, which scope ${scope} does not permit (needs branch-push or higher)${bookkeepingHint}`,
+					};
+				}
+				if (mutation === "git push") {
+					const problem = pushProblem(segment, defaultBranch);
+					if (problem !== undefined) {
+						return {
+							behavior: "deny",
+							message: `"git push" refused: ${problem}${bookkeepingHint}`,
+						};
 					}
 				}
 				const overreach = issueEditOverreachIn(segment);

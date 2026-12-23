@@ -7,10 +7,9 @@
  * binding keeps a board outside the repo, since moving a ticket is an external
  * write. Two things about it are worth holding on to:
  *
- *   - It needs `mainBookkeeping` as well as its tier. It commits `.week-plan/`
- *     state to the default branch both before the first order and before
- *     stopping, so a flat "the deploy key cannot push to main" rule would make
- *     it unrunnable. The guarded-push helper is what keeps that honest.
+ *   - It needs `mainBookkeeping` as well as its tier. Its `.week-plan/` state
+ *     belongs on the default branch, which no agent may push to, so it leaves
+ *     those files uncommitted and Arnold pushes them after the run.
  *   - Its prompt guardrails are reproduced in the allow-list below rather than
  *     trusted as prose. `git push --force`, `gh pr merge` and `gh pr ready` are
  *     absent on purpose, not by oversight.
@@ -138,7 +137,7 @@ export const manifest: AgentManifest = {
 	notes: [
 		"Registered before role gating (Phase 8), so nothing gates who can start it. It pushes branches and opens draft PRs against the real remote.",
 		"Never force-pushes, never changes a PR base, never marks ready for review, never merges, never runs /fix-pr-comments. Those commands are absent from the allow-list, not merely discouraged.",
-		"Needs mainBookkeeping for its .week-plan/ commits; the guarded-push helper must validate the staged diff against those globs before the push is allowed.",
+		"Its .week-plan/ files reach main through mainBookkeeping: Arnold commits and pushes the changed ones after a run that succeeded. The agent's own pushes to main are refused.",
 		"Turns ambiguity into a park, never a question: it is written for the case where nobody is watching.",
 	],
 };

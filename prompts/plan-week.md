@@ -347,28 +347,23 @@ independent, write `merged`.
 Say which kind each dependency is in the Step 7 queue table, not only in the
 JSON, so the choice is visible when the operator reads the plan.
 
-## Step 8 — Commit and report
+## Step 8 — Leave the plan in place and report
 
 The plan lives on `{{defaultBranch}}` — that is where `/work-queue` reads it.
-**`.week-plan/` is deliberately split between tracked and ignored, so stage only
-the tracked half:**
+**`.week-plan/` is deliberately split between tracked and ignored:**
 
-- **Tracked, and what you commit** — `.week-plan/WEEK-<YYYY>-W<ww>.md`,
+- **Tracked, and what reaches the branch** — `.week-plan/WEEK-<YYYY>-W<ww>.md`,
   `.week-plan/orders/`, `.week-plan/parked/`, `.week-plan/followups.md`. These
   are shared state: reviewable, they survive the machine, and a parked order's
   question reaches someone who is not at this checkout.
-- **Ignored, and never staged** — `.week-plan/queue.jsonl`,
+- **Ignored, and never committed** — `.week-plan/queue.jsonl`,
   `.week-plan/queue-*.jsonl`, `.week-plan/log.jsonl` (see `.gitignore`). They
   are the executor's live bookkeeping and flip status on every order.
 
-So: if the tree is clean, `git checkout {{defaultBranch}} && git pull`, stage
-the explicit tracked paths above (never `git add -A`, and never `git add -f` —
-a refusal means you are staging the ignored half), and commit in the project's
-commit format (see the conventions file) with a subject that says
-`plan week <YYYY>-W<ww> — <n> orders, <h>h capacity` and carries `[skip ci]`,
-then push. If the tree is dirty or you are on a feature branch, do NOT switch or
-stash — leave the plan uncommitted and say so; `/work-queue` tolerates that.
-Never open a PR, never touch the project's source tree.
+Do not run `git add`, `git commit` or `git push`: they are refused. Leave the files
+uncommitted where you wrote them. When this run ends successfully, Arnold commits
+the changed tracked files onto `{{defaultBranch}}` and pushes them. Never open a
+PR, never touch the project's source tree.
 
 State in the report that `queue.jsonl` is intentionally untracked, so nobody
 reads its absence from a fresh clone as a missing plan.

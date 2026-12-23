@@ -105,6 +105,8 @@ export function escalationPrompt(
 		firstReport: string;
 		changedFiles: string[];
 		patch: string;
+		/** Set when the agent's outcome is a json block: the codes it may use. */
+		outcomeReasonCodes?: string[];
 		maxPatchChars?: number;
 	},
 ): string {
@@ -123,6 +125,14 @@ export function escalationPrompt(
 		"Do not redo the first pass: do not re-run the lint, type or test checks it ran, and do not re-review what it covered. If you edit files, say what you changed and why. You have about " +
 			`${spec.maxTurns} turns. Write your summary before you run out, even if you did not finish.`,
 		"",
+		// The run's outcome is read from the last message, which is now this pass's.
+		...(input.outcomeReasonCodes === undefined
+			? []
+			: [
+					"End your summary with one fenced json block, the last in your message: the block that ends the first pass's report, updated so it covers both passes. Keep its keys, add what you fixed or left, and set `outcome` and `reasonCode` for the whole review. " +
+						`\`reasonCode\` is one of: ${input.outcomeReasonCodes.join(", ")}. Leave \`escalate\` out; there is no third pass.`,
+					"",
+				]),
 		"## Why you were called",
 		"",
 		...input.reasons.map((r) => `- ${r}`),

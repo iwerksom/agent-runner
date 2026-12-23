@@ -145,7 +145,21 @@ export const manifest: AgentManifest = {
 		},
 	],
 
-	reasonCodes: [],
+	outcome: { kind: "json-block" },
+	reasonCodes: [
+		"correctness",
+		"security",
+		"error-handling",
+		"types",
+		"contract",
+		"missing-tests",
+		"conventions",
+		"structure",
+		"doc-drift",
+		"failing-check",
+		"mixed",
+		"none",
+	],
 	budget: { dailyCostCapUsd: 4, maxTurns: 30, maxWallClockMinutes: 25 },
 
 	notes: [

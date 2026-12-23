@@ -368,9 +368,9 @@ export function AgentManifestPanel({ agentManifestAgent }: { agentManifestAgent:
 							</span>
 							<PathList pathListItems={agent.mainBookkeeping.paths} />
 							<p className="text-[11px] text-default-500">
-								Commits these paths straight to the default branch through the
-								guarded push, which refuses unless every staged path matches and the
-								commit carries [skip ci].
+								After a run that succeeded, Arnold commits the changed files that
+								match onto the default branch and pushes them, with [skip ci]. The
+								agent itself cannot push there.
 							</p>
 						</div>
 					) : undefined}

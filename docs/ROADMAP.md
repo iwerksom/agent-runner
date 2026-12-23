@@ -185,7 +185,7 @@ other than the author uses the console (DECISIONS #26).
 
 **Features**
 
-- [3.1 Mutating agents on ledtraad](features/3.1-mutating-agents-on-ledtraad.md): In progress (#36, #26; #53, #64 and #66 done)
+- [3.1 Mutating agents on ledtraad](features/3.1-mutating-agents-on-ledtraad.md): In progress (#36, #75; #26, #53, #64, #66, #73 and #74 done)
 - [3.2 Run results reach the checkout](features/3.2-run-results-reach-the-checkout.md): Done (#78, #79)
 
 **Acceptance criteria**
@@ -200,8 +200,8 @@ other than the author uses the console (DECISIONS #26).
 - A `working-tree` run's changes are stored as a patch and can be applied to the checkout from the run page; a per-agent `onChanges` setting (`patch` by default) can instead commit them to a branch or fast-forward the checkout.
 - A `work-queue` run records the branch it created and the draft PR it opened on
   the run row, and both are linked from the run detail page.
-- Agents needing a bookkeeping commit on the default branch can perform it
-  through the guarded-push helper.
+- An agent's bookkeeping files reach the default branch through Arnold's guarded
+  push after the run; no agent pushes there itself (built, DECISIONS #37).
 - Before this phase: confirm whether the target repo's agent state directories
   are git-ignored. If they are, that state does not travel with a checkout and
   must be primed from the artifact store. `statePaths` already carries a `source`

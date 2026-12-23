@@ -13,7 +13,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -77,6 +77,7 @@ import {
 	patchApplyBlocker,
 	patchFiles,
 } from "../packages/core/src/changes.js";
+import { bookkeepingMessage, pushBookkeeping } from "../packages/core/src/bookkeeping.js";
 import { runSandboxSelfTest } from "../packages/core/src/selftest.js";
 import { registryManifestsBySlug } from "../registry/index.js";
 import { manifest as aiSmellScan } from "../registry/example-repo/ai-smell-scan.js";
@@ -269,153 +270,263 @@ console.log("\n[7] global tool denial: PowerShell is refused ahead of the allow-
 	check("the same command through Bash is allowed", bash.behavior === "allow");
 }
 
-console.log("\n[8] mainBookkeeping: plan-week commits .week-plan/ to main and nothing else");
+console.log("\n[8] no agent commits or pushes its own bookkeeping (DECISIONS #37)");
 {
-	// The reader is stubbed rather than driven off a real worktree: the decision
-	// under test is "given these paths, allow or deny", and staging real files in
-	// the checkout to test it would leave the smoke run with dirty state.
-	const readerCalls: Array<[string, string | undefined]> = [];
-	const gateWith = (touched: string[]) =>
-		buildCanUseTool({
-			manifest: planWeek,
-			workspacePath: checkout,
-			defaultBranch: "main",
-			readBookkeepingPaths: async (_workspace, kind, againstRef) => {
-				readerCalls.push([kind, againstRef]);
-				return touched;
-			},
-		});
-
-	const clean = gateWith([".week-plan/WEEK-2026-W34.md", ".week-plan/queue.jsonl"]);
-	const good = await clean("Bash", { command: 'git commit -m "plan: week 34 [skip ci]"' });
-	check("a commit of granted paths with [skip ci] is allowed", good.behavior === "allow");
-	check(
-		"a commit is vetted against the staged diff",
-		readerCalls.at(-1)?.[0] === "staged",
-		JSON.stringify(readerCalls.at(-1)),
-	);
-	const push = await clean("Bash", { command: "git push origin main" });
-	check("pushing those commits to main is allowed", push.behavior === "allow");
-	// The ref matters: a leased worktree is on a detached HEAD with no upstream and
-	// no remote-tracking refs, so the diff has to name the branch explicitly.
-	check(
-		"a push is vetted against <target>..HEAD, not @{upstream}",
-		readerCalls.at(-1)?.[0] === "unpushed" && readerCalls.at(-1)?.[1] === "main",
-		JSON.stringify(readerCalls.at(-1)),
-	);
-
-	const noSkipCi = await clean("Bash", { command: 'git commit -m "plan: week 34"' });
-	check("a commit without [skip ci] is denied", noSkipCi.behavior === "deny");
-	const stagesAll = await clean("Bash", { command: 'git commit -am "plan: week 34 [skip ci]"' });
-	check(
-		"git commit -am is denied, because -a defeats the diff check",
-		stagesAll.behavior === "deny",
-	);
-	const noMessage = await clean("Bash", { command: "git commit" });
-	check("a commit with no -m is denied, having no message to vet", noMessage.behavior === "deny");
-	// Denied by the allow-list before the grant is ever consulted, since plan-week
-	// has no `Bash(git merge*)` entry. Asserted on the message so it stays obvious
-	// which layer said no.
-	const merge = await clean("Bash", { command: "git merge origin/main" });
-	check("git merge is denied", merge.behavior === "deny");
-	check(
-		"and the denial names the allow-list rather than implying Bash is banned",
-		merge.behavior === "deny" && merge.message.includes("entries are:"),
-		merge.behavior === "deny" ? merge.message : "allowed",
-	);
-
-	const dirty = gateWith([".week-plan/WEEK-2026-W34.md", "src/app/page.tsx"]);
-	const leaked = await dirty("Bash", { command: 'git commit -m "plan: week 34 [skip ci]"' });
-	check("a commit touching src/ is denied", leaked.behavior === "deny");
-	check(
-		"the denial names the offending path",
-		leaked.behavior === "deny" && leaked.message.includes("src/app/page.tsx"),
-		leaked.behavior === "deny" ? leaked.message : "allowed",
-	);
-	const leakedPush = await dirty("Bash", { command: "git push origin main" });
-	check("pushing a diff that touches src/ is denied", leakedPush.behavior === "deny");
-
-	const empty = gateWith([]);
-	const nothing = await empty("Bash", { command: 'git commit -m "plan [skip ci]"' });
-	check("a commit with nothing staged is denied", nothing.behavior === "deny");
-}
-
-console.log("\n[9] mainBookkeeping applies above branch-push, where the tier test is satisfied");
-{
-	// work-queue sits at draft-pr, so `vcsMutationIn` never fires for it. Its push
-	// to main is nonetheless gated, which is the whole reason the grant is
-	// orthogonal to the tier — and its ordinary pushes to a WO branch must stay
-	// untouched, or the gate has broken the agent it was meant to constrain.
-	const gateWith = (touched: string[]) =>
-		buildCanUseTool({
-			manifest: workQueue,
-			workspacePath: checkout,
-			defaultBranch: "main",
-			readBookkeepingPaths: async () => touched,
-		});
-
-	const featureBranch = await gateWith(["src/app/page.tsx"])("Bash", {
-		command: "git push origin wo-3-rename-the-thing",
-	});
-	check(
-		"a draft-pr agent still pushes freely to a feature branch",
-		featureBranch.behavior === "allow",
-		featureBranch.behavior === "deny" ? featureBranch.message : "",
-	);
-
-	const toMain = await gateWith(["src/app/page.tsx"])("Bash", {
-		command: "git push origin main",
-	});
-	check("but a push of src/ to main is denied at draft-pr too", toMain.behavior === "deny");
-
-	const bookkeeping = await gateWith([".week-plan/queue.jsonl"])("Bash", {
-		command: "git push origin main",
-	});
-	check("while a push of .week-plan/ to main is allowed", bookkeeping.behavior === "allow");
-
-	// A qualified refspec lands on main just as plainly as the bare name does, so
-	// the destination side has to be read rather than the whole operand.
-	const refspec = await gateWith(["src/app/page.tsx"])("Bash", {
-		command: "git push origin HEAD:refs/heads/main",
-	});
-	check(
-		"a fully qualified refspec is recognised as landing on main",
-		refspec.behavior === "deny",
-	);
-}
-
-console.log("\n[10] mainBookkeeping fails closed when it cannot read the diff");
-{
-	const noReader = buildCanUseTool({
+	const gate = buildCanUseTool({
 		manifest: planWeek,
 		workspacePath: checkout,
 		defaultBranch: "main",
 	});
-	const unwired = await noReader("Bash", { command: 'git commit -m "plan [skip ci]"' });
-	check("no reader wired up denies rather than allows", unwired.behavior === "deny");
-
-	const throwingReader = buildCanUseTool({
-		manifest: planWeek,
-		workspacePath: checkout,
-		defaultBranch: "main",
-		readBookkeepingPaths: async () => {
-			throw new Error("no upstream configured");
+	for (const command of ['git commit -m "plan [skip ci]"', "git push origin main"]) {
+		const decision = await gate("Bash", { command });
+		check(`plan-week (artifacts) may not run ${command}`, decision.behavior === "deny");
+	}
+	// Even with the command on the allow-list, the scope refuses, and says what
+	// happens to the files instead.
+	const allowed = buildCanUseTool({
+		manifest: {
+			...planWeek,
+			tools: { ...planWeek.tools, allowedTools: ["Bash(git commit*)", "Bash(git push*)"] },
 		},
+		workspacePath: checkout,
+		defaultBranch: "main",
 	});
-	const failed = await throwingReader("Bash", { command: "git push origin main" });
-	check("a git failure in the reader denies rather than allows", failed.behavior === "deny");
+	const refused = await allowed("Bash", { command: 'git commit -m "plan [skip ci]"' });
+	check(
+		"a grant below branch-push does not permit a commit, and the refusal says what to do",
+		refused.behavior === "deny" && refused.message.includes("Arnold commits and pushes them"),
+		refused.behavior === "deny" ? refused.message : "allowed",
+	);
+}
 
-	// scoper is read-only with no grant at all, which is the case that must stay
-	// denied no matter how the bookkeeping path is wired.
+console.log("\n[9] a push tier pushes its own branch and never the default one");
+{
+	const gate = buildCanUseTool({
+		manifest: workQueue,
+		workspacePath: checkout,
+		defaultBranch: "main",
+	});
+	const push = async (command: string) => (await gate("Bash", { command })).behavior;
+	for (const command of [
+		"git push origin wo-3-rename-the-thing",
+		"git push origin wo/3:wo/3",
+		'git push origin "wo-3"',
+		"git push origin -u HEAD:refs/heads/wo-3",
+	]) {
+		check(`allowed: ${command}`, (await push(command)) === "allow");
+	}
+	// The second to seventh were allowed until this check read refspecs strictly.
+	for (const command of [
+		"git push origin main",
+		"git push origin +main",
+		"git push origin wo-3 main",
+		"git push origin HEAD",
+		"git push origin heads/main",
+		'git push origin "main"',
+		"git push origin wo-3 --force",
+		"git push origin HEAD:refs/heads/main",
+		"git push origin wo-3:main",
+		"git push origin :wo-3",
+		"git push origin +wo-3",
+		"git push origin wo-3 --mirror",
+		"git push origin refs/heads/*:refs/heads/*",
+		"git push origin $BRANCH",
+		"git push origin",
+		"git push",
+	]) {
+		check(`refused: ${command}`, (await push(command)) === "deny");
+	}
+	const unknownDefault = buildCanUseTool({ manifest: workQueue, workspacePath: checkout });
+	check(
+		"with an unknown default branch every push is refused",
+		(await unknownDefault("Bash", { command: "git push origin wo-3" })).behavior === "deny",
+	);
 	const readOnly = buildCanUseTool({
 		manifest: scoper,
 		workspacePath: checkout,
 		declaredTools: ["Read", "Grep", "Glob", "Bash"],
 		defaultBranch: "main",
-		readBookkeepingPaths: async () => [".week-plan/x.md"],
 	});
-	const scoperPush = await readOnly("Bash", { command: "git push origin main" });
-	check("a read-only agent with no grant is still denied", scoperPush.behavior === "deny");
+	check(
+		"a read-only agent may not push at all",
+		(await readOnly("Bash", { command: "git push origin wo-3" })).behavior === "deny",
+	);
+}
+
+console.log("\n[10] the guarded push: Arnold lands the granted files and nothing else");
+{
+	const scratch = await mkdtemp(path.join(os.tmpdir(), "arnold-smoke-bookkeeping-"));
+	try {
+		const git = (cwd: string, ...args: string[]): string => {
+			const result = spawnSync(
+				"git",
+				["-C", cwd, "-c", "user.name=s", "-c", "user.email=s@s", ...args],
+				{ encoding: "utf8" },
+			);
+			if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`);
+			return result.stdout;
+		};
+		const seed = path.join(scratch, "seed");
+		const remote = path.join(scratch, "remote.git");
+		const mirror = path.join(scratch, "mirror.git");
+		await mkdir(path.join(seed, ".week-plan", "orders"), { recursive: true });
+		git(seed, "init", "-q", "-b", "main");
+		await writeFile(path.join(seed, ".gitignore"), ".week-plan/queue.jsonl\n");
+		await writeFile(path.join(seed, "app.ts"), "one\n");
+		await writeFile(path.join(seed, ".week-plan", "followups.md"), "old\n");
+		await writeFile(path.join(seed, ".week-plan", "orders", "WO-1.md"), "order\n");
+		git(seed, "add", "-A");
+		git(seed, "commit", "-q", "-m", "base");
+		git(scratch, "clone", "-q", "--bare", seed, remote);
+		git(scratch, "clone", "-q", "--bare", remote, mirror);
+		const baseSha = git(seed, "rev-parse", "HEAD").trim();
+		git(seed, "remote", "add", "origin", remote);
+
+		let count = 0;
+		const newWorktree = (): string => {
+			count += 1;
+			const worktree = path.join(scratch, `wt-${count}`);
+			git(mirror, "worktree", "add", "-q", "--detach", worktree, baseSha);
+			return worktree;
+		};
+		const land = (workspacePath: string) =>
+			pushBookkeeping({
+				workspacePath,
+				mirrorPath: mirror,
+				baseSha,
+				grantedPaths: planWeek.mainBookkeeping?.paths ?? [],
+				target: { kind: "path", path: remote },
+				token: undefined,
+				defaultBranch: "main",
+				message: bookkeepingMessage("plan-week", "run1"),
+				identity: { name: "Arnold", email: "arnold@localhost" },
+			});
+		const tip = () => git(remote, "rev-parse", "main").trim();
+
+		check(
+			"a run that changed no granted file pushes nothing",
+			(await land(newWorktree())) === undefined,
+		);
+
+		// Somebody else's commit lands while the run works.
+		await writeFile(path.join(seed, "app.ts"), "two\n");
+		git(seed, "commit", "-q", "-am", "other work");
+		git(seed, "push", "-q", "origin", "main");
+		const movedTip = tip();
+
+		const run = newWorktree();
+		await writeFile(path.join(run, "app.ts"), "agent edit\n");
+		await writeFile(path.join(run, "stray.md"), "stray\n");
+		await writeFile(path.join(run, ".week-plan", "WEEK 1.md"), "plan\n");
+		await writeFile(path.join(run, ".week-plan", "queue.jsonl"), "{}\n");
+		await rm(path.join(run, ".week-plan", "orders", "WO-1.md"));
+		// A clean filter the agent configured would run on the host if it were loaded.
+		const canary = path.join(scratch, "filter-ran");
+		git(run, "config", "filter.evil.clean", `touch ${canary}; cat`);
+		await writeFile(path.join(run, ".gitattributes"), "* filter=evil\n");
+		const statusBefore = readdirSync(run).join();
+		const landed = await land(run);
+		check("the granted changes are pushed", landed?.pushed === true, landed?.note);
+		check(
+			"only granted files are in the commit: a new one and a deletion",
+			git(remote, "diff", "--name-status", "-z", movedTip, "main") ===
+				"A\0.week-plan/WEEK 1.md\0D\0.week-plan/orders/WO-1.md\0",
+			git(remote, "diff", "--name-status", movedTip, "main"),
+		);
+		check(
+			"it is one commit on the remote's own tip, keeping the other work",
+			git(remote, "rev-parse", "main^").trim() === movedTip &&
+				git(remote, "show", "main:app.ts") === "two\n",
+		);
+		const shown = git(remote, "log", "-1", "--format=%an|%cn|%s", "main").trim();
+		check(
+			"Arnold is the author and the subject carries [skip ci]",
+			shown === "Arnold|Arnold|chore(plan-week): record run run1 [skip ci]",
+			shown,
+		);
+		check("the worktree's git configuration was not loaded", !existsSync(canary));
+		check(
+			"the worktree's files are left as they were",
+			readdirSync(run).join() === statusBefore,
+		);
+		const again = await land(run);
+		check(
+			"landing the same files again pushes nothing",
+			again?.pushed === false && again.note === "already on main",
+			again?.note,
+		);
+
+		await writeFile(path.join(seed, ".week-plan", "followups.md"), "theirs\n");
+		git(seed, "pull", "-q", "--rebase", "--autostash", "origin", "main");
+		git(seed, "commit", "-q", "-am", "their followups");
+		git(seed, "push", "-q", "origin", "main");
+		const theirs = tip();
+		const conflicting = newWorktree();
+		await writeFile(path.join(conflicting, ".week-plan", "followups.md"), "ours\n");
+		await writeFile(path.join(conflicting, ".week-plan", "WEEK-2.md"), "plan\n");
+		const conflict = await land(conflicting);
+		check(
+			"a file that also changed on main stops the whole push, and names the file",
+			conflict?.pushed === false &&
+				(conflict.note ?? "").includes("followups.md changed on main") &&
+				tip() === theirs,
+			conflict?.note,
+		);
+
+		const linked = newWorktree();
+		await symlink("/etc/hostname", path.join(linked, ".week-plan", "link.md"));
+		const link = await land(linked);
+		check(
+			"a symlink is not a state file",
+			link?.pushed === false && (link.note ?? "").includes("not a plain file"),
+			link?.note,
+		);
+
+		// The branch moves between Arnold's fetch and its push: a hook on the remote
+		// lands one competing commit the first time a push arrives.
+		const racing = newWorktree();
+		await writeFile(path.join(racing, ".week-plan", "WEEK-3.md"), "plan\n");
+		const competing = git(
+			remote,
+			"commit-tree",
+			"main^{tree}",
+			"-p",
+			"main",
+			"-m",
+			"competing",
+		).trim();
+		const hook = path.join(remote, "hooks", "pre-receive");
+		await mkdir(path.dirname(hook), { recursive: true });
+		await writeFile(
+			hook,
+			`#!/bin/sh\nrm "$0"\nunset GIT_QUARANTINE_PATH\ngit update-ref refs/heads/main ${competing}\n`,
+			{ mode: 0o755 },
+		);
+		const raced = await land(racing);
+		check(
+			"when main moves first, the commit is rebuilt on the new tip and never forced",
+			raced?.pushed === true && git(remote, "rev-parse", "main^").trim() === competing,
+			raced?.note,
+		);
+
+		const noToken = await pushBookkeeping({
+			workspacePath: racing,
+			mirrorPath: mirror,
+			baseSha,
+			grantedPaths: [".week-plan/**"],
+			target: { kind: "https", url: "https://github.com/o/r.git" },
+			token: undefined,
+			defaultBranch: "main",
+			message: "m",
+			identity: { name: "Arnold", email: "arnold@localhost" },
+		});
+		check(
+			"a GitHub push without a token stops before it contacts GitHub and says what to set",
+			noToken?.pushed === false && (noToken.note ?? "").includes("ARNOLD_GH_PUSH_TOKEN"),
+		);
+	} finally {
+		await rm(scratch, { recursive: true, force: true });
+	}
 }
 
 console.log("\n[11] notary: a run records the ticket it was dispatched against");
@@ -2335,6 +2446,38 @@ console.log("\n[26] escalation: a stronger second pass, decided by Arnold (#75)"
 				.length === 0 &&
 			parseEscalationRequest("I was unable to verify the library's behaviour.").length === 0,
 	);
+	// The review's outcome and its request share one block (#26), so both readers
+	// have to accept it.
+	const prompt = await readFile("prompts/pre-pr-review.md", "utf8");
+	const example = /```json\s*\n([\s\S]*?)\n\s*```/.exec(prompt)?.[1] ?? "{}";
+	const record = JSON.parse(example) as Record<string, string>;
+	check(
+		"the prompt's outcome block parses and its reason codes are the manifests'",
+		record["outcome"] === "clean | fixed | issues-left" &&
+			record["reasonCode"] === ledtraadPrePrReview.reasonCodes?.join(" | ") &&
+			record["reasonCode"] === prePrReview.reasonCodes?.join(" | "),
+	);
+	check(
+		"both bindings read the outcome from that block",
+		ledtraadPrePrReview.outcome?.kind === "json-block" &&
+			prePrReview.outcome?.kind === "json-block",
+	);
+	check(
+		"the escalate list is read from the outcome block, and an empty one asks for nothing",
+		parseEscalationRequest(
+			flagBlock('{"outcome":"fixed","escalate":[{"file":"a.py","reason":"unsure"}]}'),
+		).length === 1 &&
+			parseEscalationRequest(flagBlock('{"outcome":"clean","escalate":[]}')).length === 0,
+	);
+	if (spec !== undefined) {
+		const facts = { reasons: [], flagged: [], firstReport: "r", changedFiles: [], patch: "" };
+		check(
+			"the second pass is told to end with the block for the whole review, only when there is one",
+			escalationPrompt(spec, { ...facts, outcomeReasonCodes: ["mixed", "none"] }).includes(
+				"is one of: mixed, none",
+			) && !escalationPrompt(spec, facts).includes("reasonCode"),
+		);
+	}
 	const quiet = { changedFiles: ["scripts/a.py"], diffLines: 10, finalText: "All green." };
 	check("no escalation without a spec", !decideEscalation(undefined, quiet).escalate);
 	check(
