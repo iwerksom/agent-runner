@@ -392,9 +392,8 @@ runs sharing one checkout would corrupt both.
    requires them. `read-only`,
    `artifacts`, and `working-tree` runs get no push credential and no GitHub
    token. This makes "the agent cannot push" a property of the environment, not
-   of the prompt. If `mainBookkeeping` is granted, the push credential is
-   available only through the guarded-push helper described in Section 14, which
-   validates the staged diff against the declared globs.
+   of the prompt. `mainBookkeeping` mounts nothing either: the
+   worker makes that push itself after the run, as Section 14 describes.
 4. **Run.** Execute with `cwd` set to the worktree.
 5. **Collect.** Resolve `artifactGlobs`, upload to the object store, create
    `Artifact` rows. Parse `outcome` into `RunOutcome` rows. Record `branch`,
@@ -532,12 +531,13 @@ an agent that pushes to a PR branch is the whole risk story.
 | `external-writes` | ADMIN                   | git push + GitHub token + Jira token        |
 
 `mainBookkeeping` is granted separately and is not a tier. An agent that has it
-may push to the default branch, but only through the worker's guarded-push
-helper, which refuses unless every path in the staged diff matches the declared
-globs and the commit message carries `[skip ci]`. So `plan-week` sits at
-`artifacts` and still gets its `.week-plan/` commit, and no agent gets a
-general-purpose push to `main`. This is the one place where a credential alone
-cannot express the policy, so the code path has to.
+gets its state files onto the default branch, but never pushes them itself: it
+leaves them uncommitted, and after a run that succeeded the worker commits the
+changed files that match the declared globs, with `[skip ci]`, and pushes that one
+commit (`bookkeeping.ts`, DECISIONS #37). So `plan-week` sits at `artifacts` and
+still gets its `.week-plan/` commit, and no agent at any tier can push to `main`.
+This is the one place where a credential alone cannot express the policy, so the
+code path has to.
 
 Registering a new agent, raising an existing agent's write scope, or granting
 `mainBookkeeping` is an ADMIN action. Record `triggeredById` on every run for the

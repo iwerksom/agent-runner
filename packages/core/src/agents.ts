@@ -46,10 +46,10 @@ export function atLeast(scope: WriteScope, floor: WriteScope): boolean {
  * Granted separately from the write-scope tier, because two agents need it at
  * different tiers: `plan-week` sits at `artifacts` and `work-queue` at
  * `draft-pr`, yet both commit their own state files straight to the default
- * branch. A flat "the deploy key cannot push to main" rule makes them
- * unrunnable, so this is orthogonal on purpose. The push goes through the
- * guarded-push helper, which refuses unless every path in the staged diff
- * matches `paths` and the commit message carries `[skip ci]`.
+ * branch. The agent never makes that push: it leaves the files uncommitted, and
+ * after a run that succeeded Arnold commits the changed ones that match `paths`,
+ * with `[skip ci]`, and pushes them (bookkeeping.ts, DECISIONS #37). Orthogonal to
+ * the tier on purpose, since neither tier says anything about these files.
  */
 export type MainBookkeeping = { paths: string[] };
 

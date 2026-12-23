@@ -23,9 +23,8 @@ order, park it and move on — that is a successful run, not a failure.
    not stash, do not commit someone else's work; report what's dirty. Files
    under `.week-plan/` are yours: `queue.jsonl` and `log.jsonl` are gitignored
    and will never show in `git status` at all, while an uncommitted
-   `WEEK-*.md`, `orders/` or `parked/` file is how `/plan-week` leaves things
-   when it ran from a feature branch — commit those on `{{defaultBranch}}`
-   yourself before the first order.
+   `WEEK-*.md`, `orders/` or `parked/` file is bookkeeping: leave it
+   uncommitted, and never stage it on an order's branch.
 3. `git fetch origin {{defaultBranch}}`. Every order branches fresh off
    `origin/{{defaultBranch}}`.
 4. **Fit the runway.** Each order may carry a `window` (the calendar block
@@ -231,21 +230,18 @@ Stop when: runway is spent, no remaining `ready` order fits the time left, or
 three consecutive orders parked (something is wrong with the plan, not the orders —
 stop and say that).
 
-Before stopping, commit the **tracked** half of your bookkeeping on
+Leave the **tracked** half of your bookkeeping uncommitted on
 `{{defaultBranch}}`: any `.week-plan/parked/` files you wrote, plus any
-`.week-plan/orders/` or `.week-plan/followups.md` edits. Use
-`chore(week-plan): record unattended run <YYYYMMDD-HHMM> [skip ci]`, stamped in
-`{{timezone}}`, and push. If that push fails, say so rather than failing
-silently.
+`.week-plan/orders/` or `.week-plan/followups.md` edits. When this run ends
+successfully, Arnold commits the changed ones onto `{{defaultBranch}}` and pushes
+them. A push to `{{defaultBranch}}` of your own is refused.
 
 `.week-plan/queue.jsonl` and `.week-plan/log.jsonl` are **gitignored on
 purpose** — they are live machine state that would otherwise add a commit per
-run. Update them on disk as normal and do not try to stage them. If `git add`
-refuses a path as ignored, that is the design, not an error: never reach for
-`git add -f`, and never edit `.gitignore` to get around it. Say in the report
-that they stayed local.
+run. Update them on disk as normal, never `git add -f` them, and never edit
+`.gitignore` to get around it. Say in the report that they stayed local.
 
-The park files are the reason this commit matters: a parked order's question is
+The park files are the reason that commit matters: a parked order's question is
 useless if it only exists on the machine that parked it.
 
 Then print, in this order:
@@ -265,8 +261,8 @@ Then print, in this order:
 
 ## Guardrails
 
-- Never push to `{{defaultBranch}}` beyond the bookkeeping commit declared
-  under "Stopping", never force-push, never change a PR base.
+- Never push to `{{defaultBranch}}`, never force-push, never change a PR base.
+  Push one order's branch by name: `git push origin <branch>`.
 - Never mark a PR ready for review, never merge, never run `/fix-pr-comments`.
 - Never `git add -A`. Stage the paths you changed, by name, so nothing rides
   along that you did not read.

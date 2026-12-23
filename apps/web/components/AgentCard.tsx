@@ -146,7 +146,7 @@ export function AgentCard({
 						) : undefined}
 						{agent.mainBookkeeping ? (
 							<Tooltip
-								content={`Commits its own state to the default branch: ${agent.mainBookkeeping.paths.join(", ")}`}
+								content={`Arnold pushes its state files to the default branch after a run: ${agent.mainBookkeeping.paths.join(", ")}`}
 								delay={200}
 								className="max-w-xs"
 							>

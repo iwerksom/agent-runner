@@ -116,17 +116,33 @@ summary is a failed run. Work in this order and stop exploring early:
    confirm the verification results. Do NOT push or open the PR unless asked —
    just leave the branch clean and ready.
 
-    If there is a place you could not judge with confidence (a comment about how
-    a library or another module behaves that you could not verify from what you
-    read, a contract you inferred), end the summary with a fenced json block
-    naming it, so a stronger second pass can look at just that:
+    End the summary with exactly one fenced json block. It is the record of the
+    review, so it must be the last fenced block in your message and it must parse:
 
     ```json
-    { "escalate": [{ "file": "path/to/file", "reason": "what you could not verify" }] }
+    {
+    	"outcome": "clean | fixed | issues-left",
+    	"reasonCode": "correctness | security | error-handling | types | contract | missing-tests | conventions | structure | doc-drift | failing-check | mixed | none",
+    	"fixed": [{ "file": "path/to/file", "what": "one sentence" }],
+    	"left": [{ "file": "path/to/file", "why": "one sentence" }],
+    	"checks": "passed | failed | not-run",
+    	"escalate": [{ "file": "path/to/file", "reason": "what you could not verify" }]
+    }
     ```
 
-    Leave the block out when you are sure. Saying "I was unable to verify" in
-    prose does nothing; only the block starts the second pass.
+    - `outcome`: `clean` when you found nothing substantive, `fixed` when you
+      fixed everything substantive you found, `issues-left` when something
+      substantive is still there or a check still fails.
+    - `reasonCode`: the class of what you found, fixed or not. `mixed` for more
+      than one class, `none` only with `clean`.
+    - `fixed` and `left` hold substantive issues only, not the subjective ones
+      from step 6. `checks` is `not-run` if any check that covers the diff could
+      not run.
+    - `escalate`: every place you could not judge with confidence (a comment
+      about how a library or another module behaves that you could not verify
+      from what you read, a contract you inferred), so a stronger second pass can
+      look at just that. An empty list when you are sure. Saying "I was unable to
+      verify" in prose does nothing; only this list starts the second pass.
 
 Goal: make the first automated review pass converge quickly. Front-load the
 substantive fixes here — especially the adversarial and doc-drift passes, which

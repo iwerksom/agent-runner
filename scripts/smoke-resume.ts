@@ -1,6 +1,6 @@
 /**
- * Purpose: check the park, answer and resume path of a `needs-human` run (feature
- * 3.1, #26) end to end, with a stand-in for the SDK's `query` and a temporary
+ * Purpose: check the park, answer and resume path of a `needs-human` run, and that a
+ * finished run's bookkeeping is pushed (feature 3.1, #26), end to end, with a stand-in for the SDK's `query` and a temporary
  * database. No model is called and nothing is spent.
  *
  * Kept apart from `smoke.ts` because that one needs no database and this one
@@ -223,6 +223,74 @@ try {
 	check(
 		"the run is back at awaiting_input with its question",
 		seen.run.status === "awaiting_input" && seen.run.pendingQuestion === "ok?",
+	);
+
+	console.log("\n[5] a run's bookkeeping is pushed by Arnold, only when the run succeeded");
+	const remote = path.join(root, "remote.git");
+	execFileSync("git", ["clone", "-q", "--bare", checkout, remote]);
+	const remoteLog = () =>
+		execFileSync("git", ["-C", remote, "log", "--format=%s", "--name-only", "main"]).toString();
+	const keeper = {
+		...manifest,
+		id: "bookkeeping-smoke",
+		execution: "unattended",
+		mainBookkeeping: { paths: [".pr-loop/reports/**"] },
+	};
+	const keeperRepo = await prisma.repo.create({
+		data: { slug: "bookkeeping-smoke", name: "b", remoteUrl: remote, localPath: checkout },
+	});
+	await prisma.agent.create({
+		data: {
+			id: keeper.id,
+			name: "b",
+			description: "d",
+			kind: "command",
+			writeScope: "artifacts",
+			execution: "unattended",
+			scopeEnforcement: "manifest",
+			promptSource: "console",
+			manifest: JSON.stringify(keeper),
+		},
+	});
+	const keeperRun = async (query: unknown) => {
+		const run = await prisma.run.create({
+			data: {
+				agentId: keeper.id,
+				repoId: keeperRepo.id,
+				status: "queued",
+				args: JSON.stringify({ prNumber: "1" }),
+				baseRef: "main",
+			},
+		});
+		await runAgent(run.id, { runQuery: queryOf(query) });
+		const events = await prisma.runEvent.findMany({ where: { runId: run.id, type: "log" } });
+		return {
+			status: (await load(run.id)).run.status,
+			logged: events.map((row) => row.payload).join("\n"),
+		};
+	};
+	const failing = fake("Out of turns.", 0.01, ".pr-loop/reports/PR-8.md");
+	const failed = await keeperRun(async function* (input: Parameters<ReturnType<typeof fake>>[0]) {
+		for await (const message of failing(input)) {
+			yield message.type === "result"
+				? { ...message, subtype: "error_max_turns", is_error: true }
+				: message;
+		}
+	});
+	check(
+		"a failed run pushes nothing",
+		failed.status === "failed" && !remoteLog().includes("PR-8.md"),
+		failed.status,
+	);
+	const kept = await keeperRun(fake("Done.", 0.01, ".pr-loop/reports/PR-9.md"));
+	check(
+		"a run that succeeded has its files on the remote's default branch, and says so",
+		kept.status === "succeeded" &&
+			/chore\(bookkeeping-smoke\): record run \S+ \[skip ci\]\n\n\.pr-loop\/reports\/PR-9\.md/.test(
+				remoteLog(),
+			) &&
+			kept.logged.includes("pushed bookkeeping to main"),
+		`${kept.status}\n${kept.logged}\n${remoteLog()}`,
 	);
 
 	await prisma.$disconnect();

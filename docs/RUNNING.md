@@ -184,7 +184,11 @@ agent can do, not who may start it (that is Phase 8).
 Credentials: a read-only forge token for agents that use `gh` goes in
 `ARNOLD_GH_READ_TOKEN`; pushing tiers need `ARNOLD_GH_PUSH_TOKEN` (or
 `ARNOLD_GH_PUSH_TOKEN_<SLUG>` for one repo) and use `ARNOLD_GIT_NAME` and
-`ARNOLD_GIT_EMAIL` for commits (DECISIONS #30).
+`ARNOLD_GIT_EMAIL` for commits (DECISIONS #30). An agent with a `mainBookkeeping`
+grant uses the same push token at any tier, but on the host: Arnold pushes its state
+files to the default branch after the run (DECISIONS #37), so the token needs to be
+allowed to push there. Without one the run still succeeds and its log says why
+nothing was pushed.
 
 To restart a console you started in the background, kill both `next dev` and
 `next-server`: killing only one leaves the old server on the port, still running

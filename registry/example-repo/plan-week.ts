@@ -10,9 +10,9 @@
  * removes that dependency entirely, which is what `unattendedIfArgs` encodes:
  * the console keeps Run disabled until one of them is supplied, and says why.
  *
- * Its write scope is `artifacts`, not `branch-push`: it never creates a branch.
- * Its only push is the `.week-plan/` bookkeeping commit on the default branch,
- * which is what `mainBookkeeping` is for.
+ * Its write scope is `artifacts`, not `branch-push`: it runs no git write at all.
+ * The plan reaches the default branch through `mainBookkeeping`: Arnold commits and
+ * pushes the changed `.week-plan/` files after the run (DECISIONS #37).
  */
 
 import type { AgentManifest } from "@arnold/core";
@@ -80,11 +80,6 @@ export const manifest: AgentManifest = {
 			"Bash(node -e*)",
 			"Bash(git status*)",
 			"Bash(git fetch*)",
-			"Bash(git checkout main)",
-			"Bash(git pull*)",
-			"Bash(git add .week-plan*)",
-			"Bash(git commit*)",
-			"Bash(git push origin main)",
 			"Bash(git diff*)",
 			"Bash(git branch*)",
 			"Bash(gh pr list*)",
@@ -149,7 +144,7 @@ export const manifest: AgentManifest = {
 	notes: [
 		"Run is disabled in the hosted console until --windows= or --hours= is supplied, because capacity source 0 needs the Chrome extension on your machine. The local-session runner (Phase 10) removes that limit.",
 		"Spawns one work-order-scoper per SURVIVOR of its step-4 screen, not per candidate, so expect fewer child runs than candidates.",
-		"Never creates a branch and never opens a PR. Its only push is the .week-plan/ bookkeeping commit on main.",
+		"Never creates a branch, commits, pushes or opens a PR. Arnold pushes the changed .week-plan/ files to main after a run that succeeded.",
 		"Hard-stops if no Atlassian tool is reachable rather than inventing a backlog from the repo.",
 	],
 };

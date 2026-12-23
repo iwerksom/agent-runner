@@ -17,13 +17,16 @@ import { query, type Options, type SDKMessage } from "@anthropic-ai/claude-agent
 import type { Agent, Repo, Run } from "@prisma/client";
 import { effectiveExecution, isTerminalStatus, onChangesOf, type AgentManifest } from "./agents.js";
 import { publishRunEvent, publishRunStatus } from "./bus.js";
-import { capturePatch, deliverRunChanges } from "./changes.js";
+import { bookkeepingMessage, pushBookkeeping } from "./bookkeeping.js";
+import { arnoldCommitIdentity, capturePatch, deliverRunChanges } from "./changes.js";
 import { collectArtifacts, parseOutcome, snapshotArtifacts } from "./collect.js";
 import { knownFindingsContext, recordFindings } from "./findings.js";
 import { requiresSandbox } from "./hold.js";
 import {
 	dockerSpawner,
 	profileFor,
+	pushTargetOf,
+	pushTokenFor,
 	resolveClaudeExecutable,
 	sandboxEnabled,
 	type SandboxProfile,
@@ -58,7 +61,6 @@ import { buildCanUseTool, intersectToolPatterns } from "./writeScope.js";
 import {
 	leaseWorkspace,
 	mirrorPathFor,
-	readBookkeepingPaths,
 	releaseWorkspace,
 	type WorkspaceLease,
 } from "./workspace.js";
@@ -281,11 +283,8 @@ export async function runAgent(
 			manifest: fullManifest,
 			workspacePath: lease.workspacePath,
 			...(declaredTools === undefined ? {} : { declaredTools }),
-			// Both are required for the mainBookkeeping gate to do anything: without
-			// the default branch every push fails closed, and without the reader the
-			// gate cannot see the diff it is supposed to be vetting.
+			// Without it every push fails closed.
 			defaultBranch: run.repo.defaultBranch,
-			readBookkeepingPaths,
 			sandboxed: sandbox !== undefined,
 		});
 
@@ -337,7 +336,7 @@ export async function runAgent(
 			// *before* canUseTool runs, so passing the manifest's list here meant a
 			// matched call skipped every check canUseTool makes beyond the pattern
 			// itself: per-segment matching, redirection targets, the external-write
-			// tier, the bookkeeping gate, deniedPaths. `Bash(gh issue edit*)`
+			// tier, the push check, deniedPaths. `Bash(gh issue edit*)`
 			// pre-approved would carry `--title` and `--body` straight past all of
 			// it. canUseTool applies the same allow-list as its rule 2, so nothing
 			// the manifest grants is lost — it is just checked properly. The SDK
@@ -504,6 +503,9 @@ export async function runAgent(
 						firstReport: finalMessageText,
 						changedFiles: prepared.diff.files,
 						patch: prepared.diff.patch,
+						...(fullManifest.outcome?.kind === "json-block"
+							? { outcomeReasonCodes: fullManifest.reasonCodes ?? [] }
+							: {}),
 					}),
 					{
 						...options,
@@ -597,6 +599,42 @@ export async function runAgent(
 				await appendRunEvent(runId, ++seq, "log", {
 					message: "delivered changes",
 					...delivery,
+				});
+			}
+		}
+		// The agent's own state files, onto the default branch (DECISIONS #37). The same
+		// condition as a delivery: half a plan is not pushed.
+		if (
+			fullManifest.mainBookkeeping !== undefined &&
+			!wallClockExpired &&
+			!inflight.cancelRequested &&
+			!resultWasError
+		) {
+			const target = pushTargetOf(run.repo.remoteUrl);
+			const landed =
+				target === undefined
+					? {
+							pushed: false,
+							files: [],
+							note: `cannot push to ${run.repo.remoteUrl}: only GitHub and local remotes are supported`,
+						}
+					: await pushBookkeeping({
+							workspacePath: lease.workspacePath,
+							mirrorPath: mirrorPathFor(run.repo.slug),
+							baseSha: lease.workspaceBaseSha,
+							grantedPaths: fullManifest.mainBookkeeping.paths,
+							target,
+							token: pushTokenFor(run.repo.slug),
+							defaultBranch: run.repo.defaultBranch,
+							message: bookkeepingMessage(run.agentId, runId),
+							identity: arnoldCommitIdentity(),
+						});
+			if (landed !== undefined) {
+				await appendRunEvent(runId, ++seq, "log", {
+					message: landed.pushed
+						? `pushed bookkeeping to ${run.repo.defaultBranch}: ${landed.files.join(", ")}`
+						: `bookkeeping not pushed: ${landed.note}`,
+					...landed,
 				});
 			}
 		}

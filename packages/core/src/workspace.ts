@@ -147,47 +147,6 @@ async function ensureMirror(repo: Repo): Promise<string> {
 	return (await syncMirror(repo)).mirror;
 }
 
-/**
- * Paths a bookkeeping commit or push would touch: the staged diff for a commit,
- * the not-yet-pushed commits for a push. This is the read half of the
- * guarded-push helper named in the `MainBookkeeping` contract; the decision half
- * is `buildCanUseTool`, which stays free of `child_process` so it can be
- * exercised without a real worktree.
- *
- * git prints forward slashes on every platform, so the result is directly
- * comparable against the manifest's globs with no separator juggling.
- *
- * `againstRef` is the branch a push would land on, and it is compared as a bare
- * name rather than through `@{upstream}` or `origin/<name>`. Neither of those
- * resolves here: a leased worktree sits on a detached HEAD, so it has no upstream,
- * and the mirror fetches `+refs/heads/*:refs/heads/*`, so it holds `refs/heads/main`
- * and no remote-tracking refs at all. The bare name is therefore the mirror's copy
- * of the branch, which is exactly the pre-push state the diff wants.
- */
-export async function readBookkeepingPaths(
-	workspacePath: string,
-	kind: "staged" | "unpushed",
-	againstRef?: string,
-): Promise<string[]> {
-	if (kind === "unpushed" && (againstRef === undefined || againstRef === "")) {
-		throw new WorkspaceError(
-			"readBookkeepingPaths needs a ref to compare an unpushed diff against",
-			{
-				workspacePath,
-			},
-		);
-	}
-	const args =
-		kind === "staged"
-			? ["-C", workspacePath, "diff", "--cached", "--name-only"]
-			: ["-C", workspacePath, "diff", "--name-only", `${againstRef}..HEAD`];
-	const { gitStdout } = await runGit(args);
-	return gitStdout
-		.split("\n")
-		.map((line) => line.trim())
-		.filter((line) => line !== "");
-}
-
 /** True when the worktree has no tracked or untracked changes. */
 export async function isWorkspaceClean(workspacePath: string): Promise<boolean> {
 	const { gitStdout } = await runGit(["-C", workspacePath, "status", "--porcelain"]);

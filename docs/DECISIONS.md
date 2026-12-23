@@ -50,7 +50,7 @@ does not mount the credential. Either alone is one bug away from a surprise push
 at different write scopes (`artifacts` and `draft-pr`) yet both commit their own
 state files straight to the default branch. A flat "the deploy key cannot push to
 the default branch" rule would make both unrunnable. The grant carries path
-globs, and a guarded-push helper must validate the staged diff against them.
+globs, and Arnold, not the agent, commits and pushes the files that match (#37).
 
 **Global denials, at every scope:** no writes under `.claude/` (the executor
 mounts a real checkout, so an agent editing it would be rewriting the registry
@@ -984,3 +984,52 @@ again.
 
 **Rejected:** holding the process open while it waits. It would spend the wall-clock
 budget on the operator and lose the question on a console restart.
+
+## 37. Arnold pushes an agent's bookkeeping; no agent pushes to the default branch
+
+Phase 3, feature 3.1, issue #26. `plan-week` and `work-queue` keep state under
+`.week-plan/` that belongs on the default branch. The `mainBookkeeping` grant let the
+agent commit and push it, with the tool gate vetting each command against the diff.
+
+That could not work, and was not safe:
+
+- `plan-week` runs at `artifacts`, whose sandbox mounts git read-only and holds no
+  token, so its commit and push fail whatever the gate says.
+- `work-queue` commits on `main` and then pushes. The gate compared `main..HEAD`,
+  which is empty once the commit is on `main`, so the push was always refused.
+- The gate looked for the default branch by name in the second operand. At
+  `branch-push` and above, `git push origin +main`, `feat main`, `HEAD`,
+  `heads/main`, `"main"` and `feat --force` were all allowed.
+- A gate reads a command line before any of it runs, so in `git add x && git commit
+&& git push` it vets a diff that does not have `x` in it yet.
+
+**Decision:** the agent leaves its state files uncommitted. After a run that succeeded,
+Arnold takes the files that changed since the run's base and match the grant, builds one
+commit on the remote's own tip with plumbing in a throwaway repository, and pushes it
+(`bookkeeping.ts`). Nothing else can be in the commit, because nothing else is put in it.
+The push is never forced; if the branch moves first the commit is rebuilt, up to three
+times. A granted file that also changed on the branch since the run started stops the
+whole push, because Arnold does not merge files. The result is a line in the run's log.
+
+The gate then has a simpler rule that holds at every tier: a push names `origin` and one
+or more plain branch names, none of them the default branch, with no flag that forces,
+deletes or widens it. Anything it does not recognise is refused.
+
+**The worktree's git configuration is never loaded for this**, because at the push tiers
+the agent could have written it, and git configuration can name programs to run on the
+host. Other host-side git calls (the release check, the patch) still load it.
+
+**Rejected:** fixing the gate's parsing and keeping the agent's push. It leaves
+`plan-week` without a way to push at all, and the ordering problem has no fix in a gate.
+**Rejected:** a tool the agent calls to push mid-run. `work-queue` committed once before
+its first order and once at the end; one push at the end carries the same files.
+
+**Cost:** a cancelled, timed-out or failed run pushes nothing, so its park files are only
+in the run's artifacts. That is the rule `onChanges` follows (#35).
+
+**Also in this change:** `pre-pr-review` ends its summary with one json block that is both
+its outcome (`clean`, `fixed`, `issues-left`, with a reason code) and its request for a
+second pass. When there is a second pass, that one writes the block for the whole review.
+
+**Not verified:** a push to GitHub with a real token (#65 covers the sandbox's; this one
+is made on the host), and neither prompt change has been run by a model.
