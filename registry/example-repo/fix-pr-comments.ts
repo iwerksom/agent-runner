@@ -10,11 +10,9 @@
  * genuine stop-and-ask points: no resolvable ticket from the branch name, and
  * the same substantive comment reappearing after being addressed.
  *
- * WARNING for the phase this is registered in. Phase 8 (role gating) and Phase 3
- * (the awaiting_input answer path) do not exist yet. So: nothing gates who can
- * start it, and when it does stop to ask, the run will sit in `awaiting_input`
- * with the question preserved but no way to answer from the console. Finish
- * those in local Claude Code until Phase 3 lands.
+ * WARNING for the phase this is registered in. Phase 8 (role gating) does not
+ * exist yet, so nothing gates who can start it. A stop-and-ask parks the run at
+ * `awaiting_input` until it is answered on the run page (feature 3.1).
  */
 
 import type { AgentManifest } from "@arnold/core";
@@ -38,12 +36,9 @@ export const manifest: AgentManifest = {
 	invocable: "direct",
 
 	// The widest scope registered: it pushes, comments on PRs and resolves threads.
-	// It is already unreachable because `needs-human` has no answer path until
-	// Phase 3, but that is an execution-mode accident rather than a decision — and
-	// the relaxation that makes it headless would silently make it pressable. The
-	// hold is stated outright so removing it has to be deliberate.
+	// The hold is stated outright, so removing it has to be deliberate.
 	disabled: {
-		reason: "Held: it needs the answer path for `awaiting_input` (Phase 3).",
+		reason: "Held: it needs the `gh` Copilot-review extension in the sandbox image (feature 3.1).",
 	},
 
 	args: [
@@ -129,7 +124,7 @@ export const manifest: AgentManifest = {
 	budget: { dailyCostCapUsd: 10, maxTurns: 120, maxWallClockMinutes: 60 },
 
 	notes: [
-		"Registered before role gating (Phase 8) and the answer path (Phase 3). Nothing gates who can start it, and a stop-and-ask leaves the run in awaiting_input with no way to answer from the console yet.",
+		"Registered before role gating (Phase 8): nothing gates who can start it. A stop-and-ask parks the run until it is answered on the run page.",
 		"Prerequisite in the executor image: the gh extension k1LoW/gh-copilot-review. Without it every run ends as copilot_error.",
 		"Spawns pr-loop-analyzer only when comments remain after the final recheck at the round cap. A clean final recheck ends as converged_on_recheck with no analyzer.",
 		"Pushes to the PR head branch, not to main, so it needs no mainBookkeeping grant.",

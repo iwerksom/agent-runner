@@ -484,10 +484,7 @@ function resolveNotRunnableReason(
 		{ execution: declaredExecution, unattendedIfArgs: relaxers },
 		Object.fromEntries(relaxers.map((name) => [name, "1"])),
 	);
-	if (bestCaseExecution !== "unattended") {
-		if (bestCaseExecution === "needs-human") {
-			return "Blocks mid-run for a human decision, so it cannot run headless.";
-		}
+	if (bestCaseExecution === "needs-local-session") {
 		return "Needs a tool only reachable from a local session.";
 	}
 	return undefined;

@@ -966,3 +966,21 @@ columns, and how far the delivery got in a new column, `Run.changesDelivery` (ru
 **Not done:** no agent uses `branch` or `commit` yet (`ledtraad-pre-pr-review` stays on
 `patch`), so neither has been seen on a real run or in a browser; `pnpm smoke` covers
 the git work against throwaway repos.
+
+## 36. A question parks the run, and the answer starts a new pass in the same worktree
+
+A `needs-human` agent asks by ending its pass with a line starting
+`ARNOLD-QUESTION:`. The Runner records what the pass cost, sets the run
+`awaiting_input` and keeps the worktree leased. The answer, given on the run page,
+starts a new pass of the same run there, with the original prompt, the agent's own
+report, the question and the answer. The dispatcher therefore starts `needs-human`
+agents; only `needs-local-session` is refused. Answering checks the tier hold, the
+sandbox self-test and the day's budget again, and a run asks at most five times.
+
+**Rejected:** resuming the SDK session. A sandboxed run's session transcript lives in
+the container's temporary home and dies with it, and a prompt is something every
+harness (Phase 4) can take. The cost is that the new pass has to look at the worktree
+again.
+
+**Rejected:** holding the process open while it waits. It would spend the wall-clock
+budget on the operator and lose the question on a console restart.

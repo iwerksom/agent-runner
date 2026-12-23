@@ -38,11 +38,13 @@ export function RunDetailLive({
 		runStreamInitialStatus: run.status,
 	});
 
-	const refreshedRef = useRef(isTerminalRunStatus(run.status));
+	// Refreshed once for the terminal status, and once each time the run parks on a
+	// question: the question itself comes with the server payload, not the stream.
+	const refreshedRef = useRef(run.status);
 	useEffect(() => {
-		if (refreshedRef.current) return;
-		if (!isTerminalRunStatus(runStreamStatus)) return;
-		refreshedRef.current = true;
+		if (refreshedRef.current === runStreamStatus) return;
+		refreshedRef.current = runStreamStatus;
+		if (!isTerminalRunStatus(runStreamStatus) && runStreamStatus !== "awaiting_input") return;
 		router.refresh();
 	}, [router, runStreamStatus]);
 
@@ -50,8 +52,9 @@ export function RunDetailLive({
 		<div className="flex flex-col gap-5">
 			<RunHeader runHeaderRun={run} runHeaderLiveStatus={runStreamStatus} />
 
-			{run.pendingQuestion ? (
+			{run.pendingQuestion && runStreamStatus === "awaiting_input" ? (
 				<PendingQuestionCallout
+					pendingQuestionRunId={run.id}
 					pendingQuestionText={run.pendingQuestion}
 					pendingQuestionStatus={runStreamStatus}
 				/>

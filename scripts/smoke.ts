@@ -43,6 +43,13 @@ import {
 } from "../packages/core/src/escalate.js";
 import { changedLineCount } from "../packages/core/src/prepare.js";
 import {
+	QUESTION_MARKER,
+	parseQuestion,
+	questionInstructions,
+	readParkedState,
+	resumeContext,
+} from "../packages/core/src/question.js";
+import {
 	capSection,
 	hostCheckExecutor,
 	prepareContext,
@@ -2459,6 +2466,40 @@ console.log("\n[26] escalation: a stronger second pass, decided by Arnold (#75)"
 			merged[0]?.usageModel === "claude-opus-5" &&
 			merged[1]?.usageCostUsd === 0.6 &&
 			merged[1]?.usageOutputTokens === 8000,
+	);
+}
+
+console.log("\n[27] a needs-human run's question, and what the resumed pass is told (#26)");
+{
+	check(
+		"the marker line and everything after it is the question",
+		parseQuestion("Done so far.\nARNOLD-QUESTION: which ticket?\n- PROJ-1\n- none") ===
+			"which ticket?\n- PROJ-1\n- none",
+	);
+	check(
+		"the last marker counts",
+		parseQuestion("ARNOLD-QUESTION: old\ntext\nARNOLD-QUESTION: new") === "new",
+	);
+	check(
+		"a marker mid-line, or with nothing after it, is not a question",
+		parseQuestion("end with `ARNOLD-QUESTION:` to ask") === undefined &&
+			parseQuestion("ARNOLD-QUESTION:   ") === undefined &&
+			parseQuestion("All done.") === undefined,
+	);
+	check("the instructions name the marker", questionInstructions().includes(QUESTION_MARKER));
+	const told = resumeContext([
+		{ question: "which ticket?", report: "I edited a.py.", answer: "PROJ-7" },
+	]);
+	check(
+		"the resumed pass is given its own report and the answer",
+		told.includes("I edited a.py.") && told.includes("PROJ-7"),
+	);
+	check(
+		"parked state survives its column, and junk reads as none",
+		readParkedState(JSON.stringify({ exchanges: [], baseline: [["a", 1]] }))?.baseline
+			.length === 1 &&
+			readParkedState(null) === undefined &&
+			readParkedState("{}") === undefined,
 	);
 }
 
